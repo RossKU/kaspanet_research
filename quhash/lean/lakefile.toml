@@ -1,6 +1,10 @@
 name = "quhash"
 version = "0.1.0"
-defaultTargets = ["QuHash"]
+defaultTargets = ["QuHash", "QuHashKaspa"]
 
 [[lean_lib]]
 name = "QuHash"
+
+[[lean_lib]]
+name = "QuHashKaspa"
+roots = ["QuHash.Kaspa"]
