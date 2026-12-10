@@ -30,7 +30,11 @@ Main results:
   common ancestor.
 * `reorg_eq`, `reorg_suffix`: undoing `k` blocks and applying `k'` others
   equals applying the new chain from the common ancestor, including the new
-  journals. `reorg_inv`: the node invariant holds after a legal reorg.
+  journals. `reorg_inv`, `reorg_enumerates`, `reorg_snapshot_binding`: the
+  node invariant, an enumeration of the database and snapshot binding after a
+  legal reorg.
+* `applyChainJ?`, `reorg?`: the same with each block checked by `checkBlock`;
+  `undo_applyChainJ?`, `reorg?_eq`, `reorg?_inv`.
 -/
 
 namespace QuHash.Kaspa
@@ -189,16 +193,16 @@ section NodeJournal
 variable [DecidableEq O] [DecidableEq α]
 
 /-- The previous value at every outpoint the diff touches. -/
-def dbJournal (V : RecordView R O α) (d : Diff R) (db : O → Option R) : List (O × Option R) :=
-  (d.spent.map V.outpoint ++ d.created.map V.outpoint).map fun p => (p, db p)
+def dbJournal (V : RecordView R O α) (d : Diff R O) (db : O → Option R) : List (O × Option R) :=
+  (d.spent ++ d.created.map V.outpoint).map fun p => (p, db p)
 
 def restoreDb (db : O → Option R) (j : List (O × Option R)) : O → Option R :=
   j.foldr (fun pv f x => if pv.1 = x then pv.2 else f x) db
 
 def applyDiffJ (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α) (n : Node R O α D)
-    (d : Diff R) : Node R O α D × Journal R O α D :=
-  let r := eventsJ H n.queue (diffEvents ord V d)
-  (⟨r.1, insertRecords V d.created (removeOutpoints V d.spent n.db)⟩,
+    (d : Diff R O) : Node R O α D × Journal R O α D :=
+  let r := eventsJ H n.queue (diffEvents ord V n.db d)
+  (⟨r.1, insertRecords V d.created (removeOutpoints d.spent n.db)⟩,
     ⟨r.2, dbJournal V d n.db⟩)
 
 def undoDiff (n : Node R O α D) (j : Journal R O α D) : Node R O α D :=
@@ -217,14 +221,14 @@ private theorem restoreDb_map (db db' : O → Option R) (ps : List O) (x : O) :
     · simp [h, Ne.symm h]
 
 theorem applyDiffJ_fst (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
-    (n : Node R O α D) (d : Diff R) : (applyDiffJ ord H V n d).1 = applyDiff ord H V n d := by
+    (n : Node R O α D) (d : Diff R O) : (applyDiffJ ord H V n d).1 = applyDiff ord H V n d := by
   simp only [applyDiffJ, applyDiff, eventsJ_fst]
 
 /-- **Exact undo.** Undoing the journal of a diff restores the full previous
 node state, including the queue's minus-count index and the database. No
 legality or consistency hypothesis is needed. -/
 theorem undo_applyDiff (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
-    (n : Node R O α D) (d : Diff R) :
+    (n : Node R O α D) (d : Diff R O) :
     undoDiff (applyDiffJ ord H V n d).1 (applyDiffJ ord H V n d).2 = n := by
   cases n with
   | mk queue db =>
@@ -234,24 +238,19 @@ theorem undo_applyDiff (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O �
   split
   · rfl
   · rename_i hx
-    have hs : x ∉ d.spent.map V.outpoint := fun h => hx (List.mem_append_left _ h)
+    have hs : x ∉ d.spent := fun h => hx (List.mem_append_left _ h)
     have hc : x ∉ d.created.map V.outpoint := fun h => hx (List.mem_append_right _ h)
     have none : utxoMap V d.created x = none := by
       apply List.find?_eq_none.mpr
       intro a ha e
       exact hc (List.mem_map.mpr ⟨a, ha, by simpa using e⟩)
-    have any : d.spent.any (fun r => V.outpoint r == x) = false := by
-      cases h : d.spent.any (fun r => V.outpoint r == x) with
-      | false => rfl
-      | true =>
-        obtain ⟨r, hr, e⟩ := List.any_eq_true.mp h
-        exact absurd (List.mem_map.mpr ⟨r, hr, by simpa using e⟩) hs
-    simp [insertRecords, removeOutpoints, none, any]
+    simp [insertRecords, removeOutpoints, none, hs]
 
 omit [DecidableEq O] [DecidableEq α] in
-theorem diffEvents_cost (ord : KeyOrder α) (V : RecordView R O α) (d : Diff R) :
-    ((diffEvents ord V d).map entryCost).sum = 13 * d.spent.length + d.created.length := by
-  have hs := (ord.sort_perm (d.spent.map V.rid)).length_eq
+theorem diffEvents_cost (ord : KeyOrder α) (V : RecordView R O α) (db : O → Option R) (d : Diff R O) :
+    ((diffEvents ord V db d).map entryCost).sum =
+      13 * (spentRecords db d).length + d.created.length := by
+  have hs := (ord.sort_perm ((spentRecords db d).map V.rid)).length_eq
   have hc := (ord.sort_perm (d.created.map V.rid)).length_eq
   simp only [List.length_map] at hs hc
   have minus : ∀ xs : List α,
@@ -274,50 +273,52 @@ theorem diffEvents_cost (ord : KeyOrder α) (V : RecordView R O α) (d : Diff R)
   rw [diffEvents, List.map_append, app, minus, plus, hs, hc]
 
 /-- **Journal size.** At most `13·|R| + |A|` queue entries and exactly
-`|R| + |A|` database entries, each of constant size. -/
+`|R| + |A|` database entries. A queue entry holds one event, one digest and
+one or two natural numbers; a database entry holds one outpoint and one
+optional record. -/
 theorem journal_size (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
-    (n : Node R O α D) (d : Diff R) :
+    (n : Node R O α D) (d : Diff R O) :
     let j := (applyDiffJ ord H V n d).2
     j.queue.length ≤ 13 * d.spent.length + d.created.length ∧
       j.db.length = d.spent.length + d.created.length := by
   refine ⟨?_, by simp [applyDiffJ, dbJournal]⟩
-  have h := eventsJ_length H n.queue (diffEvents ord V d)
+  have h := eventsJ_length H n.queue (diffEvents ord V n.db d)
   rw [diffEvents_cost] at h
-  exact h
+  have le : (spentRecords n.db d).length ≤ d.spent.length := List.length_filterMap_le _ _
+  simp only [applyDiffJ]
+  omega
 
 /-! ## Blocks, chains and reorgs -/
 
 section Chains
 
-variable [DecidableEq R]
-
 def applyBlockJ (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α) (n : Node R O α D)
-    (b : Block R) : Node R O α D × Journal R O α D :=
-  applyDiffJ ord H V n b.net
+    (b : Block R O) : Node R O α D × Journal R O α D :=
+  applyDiffJ ord H V n (b.net V)
 
 theorem undo_applyBlock (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
-    (n : Node R O α D) (b : Block R) :
+    (n : Node R O α D) (b : Block R O) :
     (applyBlockJ ord H V n b).1 = applyBlock ord H V n b ∧
       undoDiff (applyBlockJ ord H V n b).1 (applyBlockJ ord H V n b).2 = n :=
-  ⟨applyDiffJ_fst ord H V n b.net, undo_applyDiff ord H V n b.net⟩
+  ⟨applyDiffJ_fst ord H V n (b.net V), undo_applyDiff ord H V n (b.net V)⟩
 
 theorem blockJournal_size (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
-    (n : Node R O α D) (b : Block R) :
+    (n : Node R O α D) (b : Block R O) :
     let j := (applyBlockJ ord H V n b).2
     j.queue.length ≤ 13 * b.spent.length + b.created.length ∧
       j.db.length ≤ b.spent.length + b.created.length := by
-  obtain ⟨hq, hd⟩ := journal_size ord H V n b.net
-  have ls : b.net.spent.length ≤ b.spent.length := List.length_filter_le _ _
-  have lc : b.net.created.length ≤ b.created.length := List.length_filter_le _ _
+  obtain ⟨hq, hd⟩ := journal_size ord H V n (b.net V)
+  have ls : (b.net V).spent.length ≤ b.spent.length := List.length_filter_le _ _
+  have lc : (b.net V).created.length ≤ b.created.length := List.length_filter_le _ _
   exact ⟨by simp only [applyBlockJ] at hq ⊢; omega, by simp only [applyBlockJ] at hd ⊢; omega⟩
 
 def applyChain (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α) (n : Node R O α D)
-    (bs : List (Block R)) : Node R O α D :=
+    (bs : List (Block R O)) : Node R O α D :=
   bs.foldl (applyBlock ord H V) n
 
 /-- Apply blocks in order, keeping one journal per block. -/
 def applyChainJ (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α) :
-    Node R O α D → List (Block R) → Node R O α D × List (Journal R O α D)
+    Node R O α D → List (Block R O) → Node R O α D × List (Journal R O α D)
   | n, [] => (n, [])
   | n, b :: bs =>
     let r := applyBlockJ ord H V n b
@@ -330,7 +331,7 @@ def undoChain (n : Node R O α D) (js : List (Journal R O α D)) : Node R O α D
 
 variable (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
 
-theorem applyChainJ_fst (n : Node R O α D) (bs : List (Block R)) :
+theorem applyChainJ_fst (n : Node R O α D) (bs : List (Block R O)) :
     (applyChainJ ord H V n bs).1 = applyChain ord H V n bs := by
   induction bs generalizing n with
   | nil => rfl
@@ -338,13 +339,13 @@ theorem applyChainJ_fst (n : Node R O α D) (bs : List (Block R)) :
     change (applyChainJ ord H V (applyBlockJ ord H V n b).1 bs).1 = applyChain ord H V (applyBlock ord H V n b) bs
     rw [ih, (undo_applyBlock ord H V n b).1]
 
-theorem applyChainJ_length (n : Node R O α D) (bs : List (Block R)) :
+theorem applyChainJ_length (n : Node R O α D) (bs : List (Block R O)) :
     (applyChainJ ord H V n bs).2.length = bs.length := by
   induction bs generalizing n with
   | nil => rfl
   | cons b bs ih => simp [applyChainJ, ih]
 
-theorem applyChainJ_append (n : Node R O α D) (bs cs : List (Block R)) :
+theorem applyChainJ_append (n : Node R O α D) (bs cs : List (Block R O)) :
     applyChainJ ord H V n (bs ++ cs) =
       ((applyChainJ ord H V (applyChainJ ord H V n bs).1 cs).1,
         (applyChainJ ord H V n bs).2 ++ (applyChainJ ord H V (applyChainJ ord H V n bs).1 cs).2) := by
@@ -353,7 +354,7 @@ theorem applyChainJ_append (n : Node R O α D) (bs cs : List (Block R)) :
   | cons b bs ih => simp [applyChainJ, ih]
 
 /-- Undoing all journals of a chain returns to its starting node. -/
-theorem undoChain_applyChainJ (n : Node R O α D) (bs : List (Block R)) :
+theorem undoChain_applyChainJ (n : Node R O α D) (bs : List (Block R O)) :
     undoChain (applyChainJ ord H V n bs).1 (applyChainJ ord H V n bs).2 = n := by
   induction bs generalizing n with
   | nil => rfl
@@ -365,7 +366,7 @@ theorem undoChain_applyChainJ (n : Node R O α D) (bs : List (Block R)) :
 
 /-- Undoing the last `k = |old|` journals of `pre ++ old` returns to the
 common ancestor, the node after `pre`. -/
-theorem undo_suffix (n : Node R O α D) (pre old : List (Block R)) :
+theorem undo_suffix (n : Node R O α D) (pre old : List (Block R O)) :
     let r := applyChainJ ord H V n (pre ++ old)
     undoChain r.1 (r.2.drop pre.length) = applyChain ord H V n pre := by
   simp only [applyChainJ_append]
@@ -373,20 +374,20 @@ theorem undo_suffix (n : Node R O α D) (pre old : List (Block R)) :
     applyChainJ_fst]
 
 /-- A reorg: undo the kept journals, then apply the new blocks with journals. -/
-def reorg (tip : Node R O α D) (js : List (Journal R O α D)) (newBlocks : List (Block R)) :
+def reorg (tip : Node R O α D) (js : List (Journal R O α D)) (newBlocks : List (Block R O)) :
     Node R O α D × List (Journal R O α D) :=
   applyChainJ ord H V (undoChain tip js) newBlocks
 
 /-- **Reorg.** Undoing the `k` old blocks and applying `k'` new ones gives the
 node state and journals of applying the new chain from the common ancestor. -/
-theorem reorg_eq (anc : Node R O α D) (old new : List (Block R)) :
+theorem reorg_eq (anc : Node R O α D) (old new : List (Block R O)) :
     reorg ord H V (applyChainJ ord H V anc old).1 (applyChainJ ord H V anc old).2 new =
       applyChainJ ord H V anc new := by
   simp only [reorg, undoChain_applyChainJ]
 
 /-- The same for a node that keeps journals for its whole chain `pre ++ old`
 and rolls back only the last `|old|` blocks. -/
-theorem reorg_suffix (n : Node R O α D) (pre old new : List (Block R)) :
+theorem reorg_suffix (n : Node R O α D) (pre old new : List (Block R O)) :
     let r := applyChainJ ord H V n (pre ++ old)
     (reorg ord H V r.1 (r.2.drop pre.length) new).1 = applyChain ord H V n (pre ++ new) := by
   simp only [reorg]
@@ -394,27 +395,175 @@ theorem reorg_suffix (n : Node R O α D) (pre old new : List (Block R)) :
   simp only [applyChain, List.foldl_append]
 
 /-- Legality of each block against the node it is applied to. -/
-inductive ChainLegal : Node R O α D → List (Block R) → Prop where
+inductive ChainLegal : Node R O α D → List (Block R O) → Prop where
   | nil (n : Node R O α D) : ChainLegal n []
-  | cons {n : Node R O α D} {b : Block R} {bs : List (Block R)}
+  | cons {n : Node R O α D} {b : Block R O} {bs : List (Block R O)}
       (here : BlockLegal V n.db b) (rest : ChainLegal (applyBlock ord H V n b) bs) :
       ChainLegal n (b :: bs)
 
-theorem applyChain_inv {n : Node R O α D} {bs : List (Block R)} {η S}
+theorem applyChain_inv {n : Node R O α D} {bs : List (Block R O)} {η S}
     (inv : NodeInv H V η n S) (legal : ChainLegal ord H V n bs) :
     ∃ η' S', NodeInv H V η' (applyChain ord H V n bs) S' := by
   induction legal generalizing η S with
   | nil => exact ⟨η, S, inv⟩
   | cons here _ ih => exact ih (applyBlock_correct ord H V inv here).1
 
-/-- After a reorg to a legal new chain, the node invariant holds, so the
-queue bounds, honest re-import and snapshot binding of `Block.lean` apply. -/
-theorem reorg_inv (anc : Node R O α D) (old new : List (Block R)) {η S}
+/-- The honest record list after a chain of raw blocks. -/
+def chainRecords : List R → List (Block R O) → List R
+  | rs, [] => rs
+  | rs, b :: bs => chainRecords (diffRecords V rs (b.net V)) bs
+
+theorem applyChain_enumerates {n : Node R O α D} {bs : List (Block R O)} {rs : List R}
+    (legal : ChainLegal ord H V n bs) (en : Enumerates V n.db rs) :
+    Enumerates V (applyChain ord H V n bs).db (chainRecords V rs bs) := by
+  induction legal generalizing rs with
+  | nil => exact en
+  | cons here _ ih => exact ih (enumerates_applyDiff ord H V here.net en)
+
+/-- After a reorg to a legal new chain, the node invariant holds. With
+`reorg_enumerates`, the snapshot results of `Block.lean` apply
+(`reorg_snapshot_binding`). -/
+theorem reorg_inv (anc : Node R O α D) (old new : List (Block R O)) {η S}
     (inv : NodeInv H V η anc S) (legal : ChainLegal ord H V anc new) :
     ∃ η' S', NodeInv H V η'
       (reorg ord H V (applyChainJ ord H V anc old).1 (applyChainJ ord H V anc old).2 new).1 S' := by
   rw [reorg_eq, applyChainJ_fst]
   exact applyChain_inv ord H V inv legal
+
+/-- An enumeration of the ancestor's database is carried through the undo and
+the new chain. -/
+theorem reorg_enumerates (anc : Node R O α D) (old new : List (Block R O)) {rs : List R}
+    (legal : ChainLegal ord H V anc new) (en : Enumerates V anc.db rs) :
+    Enumerates V
+      (reorg ord H V (applyChainJ ord H V anc old).1 (applyChainJ ord H V anc old).2 new).1.db
+      (chainRecords V rs new) := by
+  rw [reorg_eq, applyChainJ_fst]
+  exact applyChain_enumerates ord H V legal en
+
+/-- **Binding after a reorg.** A snapshot accepted at the commitment of the
+node after a legal reorg is that node's state and database, or the extractor
+run against the honest snapshot returns a collision. -/
+theorem reorg_snapshot_binding [DecidableEq R] [DecidableEq D] (anc : Node R O α D)
+    (old new : List (Block R O)) {η S rs o rs' A t} (inv : NodeInv H V η anc S)
+    (legal : ChainLegal ord H V anc new) (en : Enumerates V anc.db rs)
+    (accept : importSnapshot H V (commit H
+      (reorg ord H V (applyChainJ ord H V anc old).1 (applyChainJ ord H V anc old).2 new).1.queue)
+      o rs' = some (A, t)) :
+    let n' := (reorg ord H V (applyChainJ ord H V anc old).1 (applyChainJ ord H V anc old).2 new).1
+    (o = opening n'.queue ∧ t = n'.queue ∧ ∀ p, utxoMap V rs' p = n'.db p) ∨
+      ∃ c, extractSnapshot H V (opening n'.queue) (chainRecords V rs new) o rs' = some c ∧
+        c.Valid H V := by
+  obtain ⟨η', S', inv'⟩ := reorg_inv ord H V anc old new inv legal
+  rcases node_snapshot_binding inv' (reorg_enumerates ord H V anc old new legal en) accept with
+    ⟨eo, _, et, maps⟩ | found
+  · exact Or.inl ⟨eo, et, maps⟩
+  · exact Or.inr found
+
+/-! ### Checked chains and reorgs
+
+The node checks each block with `checkBlock` before applying it. A chain is
+accepted only if every block passes against the node it is applied to. -/
+
+/-- The checked block update with its journal. -/
+def applyBlockJ? (n : Node R O α D) (b : Block R O) : Option (Node R O α D × Journal R O α D) :=
+  if checkBlock V n b then some (applyBlockJ ord H V n b) else none
+
+/-- **Exact undo, checked.** -/
+theorem undo_applyBlockJ? {n n' : Node R O α D} {b : Block R O} {j : Journal R O α D}
+    (ok : applyBlockJ? ord H V n b = some (n', j)) :
+    applyBlock? ord H V n b = some n' ∧ undoDiff n' j = n := by
+  unfold applyBlockJ? at ok
+  cases c : checkBlock V n b with
+  | false => simp [c] at ok
+  | true =>
+    simp only [c, if_true, Option.some.injEq] at ok
+    have u := undo_applyBlock ord H V n b
+    rw [ok] at u
+    exact ⟨by simp [applyBlock?, c, ← u.1], u.2⟩
+
+/-- Apply blocks with journals, stopping with `none` at the first block that
+fails the check. -/
+def applyChainJ? : Node R O α D → List (Block R O) → Option (Node R O α D × List (Journal R O α D))
+  | n, [] => some (n, [])
+  | n, b :: bs =>
+    if checkBlock V n b then
+      (applyChainJ? (applyBlockJ ord H V n b).1 bs).map fun r => (r.1, (applyBlockJ ord H V n b).2 :: r.2)
+    else none
+
+/-- An accepted checked chain is the unchecked chain. -/
+theorem applyChainJ?_eq {n : Node R O α D} {bs : List (Block R O)} {r}
+    (ok : applyChainJ? ord H V n bs = some r) : r = applyChainJ ord H V n bs := by
+  induction bs generalizing n r with
+  | nil => simp only [applyChainJ?, Option.some.injEq] at ok; exact ok.symm
+  | cons b bs ih =>
+    unfold applyChainJ? at ok
+    cases c : checkBlock V n b with
+    | false => simp [c] at ok
+    | true =>
+      simp only [c, if_true] at ok
+      cases h : applyChainJ? ord H V (applyBlockJ ord H V n b).1 bs with
+      | none => simp [h] at ok
+      | some r' =>
+        rw [h] at ok
+        rw [← Option.some.inj ok, ih h]
+        rfl
+
+/-- An accepted checked chain is legal. -/
+theorem applyChainJ?_legal {n : Node R O α D} {bs : List (Block R O)} {r η S}
+    (inv : NodeInv H V η n S) (ok : applyChainJ? ord H V n bs = some r) : ChainLegal ord H V n bs := by
+  induction bs generalizing n r η S with
+  | nil => exact .nil n
+  | cons b bs ih =>
+    unfold applyChainJ? at ok
+    cases c : checkBlock V n b with
+    | false => simp [c] at ok
+    | true =>
+      simp only [c, if_true] at ok
+      have legal := (checkBlock_iff inv b).mp c
+      cases h : applyChainJ? ord H V (applyBlockJ ord H V n b).1 bs with
+      | none => simp [h] at ok
+      | some r' =>
+        rw [(undo_applyBlock ord H V n b).1] at h
+        exact .cons legal (ih (applyBlock_correct ord H V inv legal).1 h)
+
+/-- **Exact undo of a checked chain.** -/
+theorem undo_applyChainJ? {n n' : Node R O α D} {bs : List (Block R O)} {js}
+    (ok : applyChainJ? ord H V n bs = some (n', js)) : undoChain n' js = n := by
+  have e := applyChainJ?_eq ord H V ok
+  have e1 : n' = (applyChainJ ord H V n bs).1 := congrArg Prod.fst e
+  have e2 : js = (applyChainJ ord H V n bs).2 := congrArg Prod.snd e
+  rw [e1, e2]
+  exact undoChain_applyChainJ ord H V n bs
+
+/-- The checked reorg: undo the kept journals, then apply the new blocks with
+checks. -/
+def reorg? (tip : Node R O α D) (js : List (Journal R O α D)) (newBlocks : List (Block R O)) :
+    Option (Node R O α D × List (Journal R O α D)) :=
+  applyChainJ? ord H V (undoChain tip js) newBlocks
+
+/-- **Reorg, checked.** If the old chain was accepted from the ancestor, the
+checked reorg gives exactly the checked application of the new chain from the
+ancestor. -/
+theorem reorg?_eq {anc tip : Node R O α D} {old : List (Block R O)} {js}
+    (hold : applyChainJ? ord H V anc old = some (tip, js)) (new : List (Block R O)) :
+    reorg? ord H V tip js new = applyChainJ? ord H V anc new := by
+  simp only [reorg?, undo_applyChainJ? ord H V hold]
+
+/-- **Invariant after a checked reorg.** The node after an accepted reorg is
+the new chain applied to the ancestor, it satisfies the node invariant, and an
+enumeration of the ancestor's database is carried to it. -/
+theorem reorg?_inv {anc tip n' : Node R O α D} {old new : List (Block R O)} {js js'} {η S rs}
+    (inv : NodeInv H V η anc S) (en : Enumerates V anc.db rs)
+    (hold : applyChainJ? ord H V anc old = some (tip, js))
+    (hnew : reorg? ord H V tip js new = some (n', js')) :
+    n' = applyChain ord H V anc new ∧ (∃ η' S', NodeInv H V η' n' S') ∧
+      Enumerates V n'.db (chainRecords V rs new) := by
+  rw [reorg?_eq ord H V hold] at hnew
+  have legal := applyChainJ?_legal ord H V inv hnew
+  have e : n' = applyChain ord H V anc new := by
+    rw [← applyChainJ_fst, ← applyChainJ?_eq ord H V hnew]
+  subst e
+  exact ⟨rfl, applyChain_inv ord H V inv legal, applyChain_enumerates ord H V legal en⟩
 
 end Chains
 

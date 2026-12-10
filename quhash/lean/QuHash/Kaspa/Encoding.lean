@@ -26,14 +26,18 @@ Main results:
   disjoint, so the combined encoding of all hash inputs is injective.
 * `queue_collision_bytes`: a collision of the paper's typed game under this
   encoding is a collision of the byte-level hash.
+* `byte_snapshot_complete`, `byte_node_snapshot_complete`: completeness of
+  the byte-level receiver for honest queues of fewer than `2^64` events.
 * `byte_snapshot_binding`: the record-layer binding of `Records.lean` ends
   in two distinct byte strings with equal byte-level hash.
-* `KeyOrder.digest`, `byte_block_snapshot_binding`: the canonical block
-  order on byte digests and per-block binding ending in a byte collision.
-* `SnapshotTrial.reduce`, `snapshot_negligible`: the same as a pointwise
-  game reduction in the style of `QuHash/Security.lean`.
-* `UtxoEntry.encode_injective`: an injective encoding of a record with
-  Kaspa's UTXO fields (field order and widths are our proposal).
+* `KeyOrder.digest`, `byte_block_snapshot_binding`,
+  `byte_applyDiff?_snapshot_binding`: the canonical block order on byte
+  digests and per-block binding ending in a byte collision.
+* `SnapshotTrial.winsGame_iff`, `SnapshotTrial.reduce`, `snapshot_negligible`:
+  the same as a pointwise game reduction in the style of `QuHash/Security.lean`.
+* `UtxoEntry.encode_injective`: an injective encoding of a record with the
+  fields of rusty-kaspa's `UtxoEntry` and its outpoint (the byte layout is our
+  proposal).
 -/
 
 namespace QuHash.Kaspa
@@ -215,8 +219,11 @@ theorem queue_collision_bytes {Hb : List Byte → Digest m}
 
 variable [DecidableEq R] [DecidableEq O]
 
-/-- The receiver at the byte level. As in `Wire.verify`, the opening length
-must fit the root's length field. -/
+/-- The receiver at the byte level. The opening length must fit the root's
+u64 length field. `Wire.verify` has the same kind of test for its field of
+`bits + 3` bits, which every honest queue fits (`QuHash.length_field_fits`);
+the u64 field is not shown to fit, so completeness here assumes fewer than
+`2^64` events (`byte_snapshot_complete`). -/
 def byteImport (c : RecordCodec R O) (Hb : List Byte → Digest m) (C : Digest m)
     (o : Opening (Digest m) (Event (Digest m))) (rs : List R) :
     Option ((Digest m → Bool) × State (Digest m) (Digest m)) :=
@@ -268,12 +275,32 @@ theorem snapshotCollision_bytes {c : RecordCodec R O} {Hb : List Byte → Digest
     exact ⟨_, _, by simp [byteReduce, found, collisionBytes],
       fun e => ne (encodeRecord_injective c e), eq⟩
 
+omit [DecidableEq R] in
+/-- **Byte-level completeness.** An honest opening whose queue has fewer than
+`2^64` events, with a record list matching the honest set, is accepted. -/
+theorem byte_snapshot_complete {c : RecordCodec R O} {Hb : List Byte → Digest m} {η s S rs}
+    (hist : History (queueHash Hb) η s S) (hm : RecordsMatch (recordView c Hb) S rs)
+    (small : s.events.length < 2 ^ 64) :
+    byteImport c Hb (commit (queueHash Hb) s) (opening s) rs = some (S, s) := by
+  unfold byteImport
+  rw [if_pos (show (opening s).events.length < 2 ^ 64 from small)]
+  exact honest_snapshot hist hm
+
+omit [DecidableEq R] in
+/-- Byte-level completeness for a node. -/
+theorem byte_node_snapshot_complete {c : RecordCodec R O} {Hb : List Byte → Digest m} {η n S rs}
+    (inv : NodeInv (queueHash Hb) (recordView c Hb) η n S)
+    (en : Enumerates (recordView c Hb) n.db rs) (small : n.queue.events.length < 2 ^ 64) :
+    byteImport c Hb (commit (queueHash Hb) n.queue) (opening n.queue) rs = some (S, n.queue) :=
+  byte_snapshot_complete inv.history (enumerates_match inv en) small
+
 /-- **Byte-level snapshot binding.** Two snapshots accepted for one
-commitment whose decoded sets, record sets or outpoint maps differ give two
-distinct byte strings with equal hash, found by `byteReduce`. -/
+commitment whose openings, decoded sets, restored states, record sets or
+outpoint maps differ give two distinct byte strings with equal hash, found by
+`byteReduce`. -/
 theorem byte_snapshot_binding {c : RecordCodec R O} {Hb : List Byte → Digest m} {C a b rs rs' A B s t}
     (ha : byteImport c Hb C a rs = some (A, s)) (hb : byteImport c Hb C b rs' = some (B, t))
-    (differ : A ≠ B ∨ (¬ ∀ u, u ∈ rs ↔ u ∈ rs') ∨
+    (differ : a ≠ b ∨ A ≠ B ∨ s ≠ t ∨ (¬ ∀ u, u ∈ rs ↔ u ∈ rs') ∨
       utxoMap (recordView c Hb) rs ≠ utxoMap (recordView c Hb) rs') :
     ∃ x y, byteReduce c Hb a rs b rs' = some (x, y) ∧ x ≠ y ∧ Hb x = Hb y := by
   obtain ⟨la, ia⟩ := byteImport_spec ha
@@ -328,14 +355,28 @@ theorem byte_block_snapshot_binding {c : RecordCodec R O}
     (accept : byteImport c Hb (commit (queueHash Hb)
       (applyDiff (KeyOrder.digest m) (queueHash Hb) (recordView c Hb) n d).queue) o rs = some (A, t)) :
     let n' := applyDiff (KeyOrder.digest m) (queueHash Hb) (recordView c Hb) n d
-    let rs₁ := rs₀.filter (fun u => decide (u ∉ d.spent)) ++ d.created
-    (o = opening n'.queue ∧ A = diffSet (recordView c Hb) S d ∧ t = n'.queue ∧
+    (o = opening n'.queue ∧ A = diffSet (recordView c Hb) S n.db d ∧ t = n'.queue ∧
         ∀ p, utxoMap (recordView c Hb) rs p = n'.db p) ∨
-      ∃ x y, byteReduce c Hb (opening n'.queue) rs₁ o rs = some (x, y) ∧ x ≠ y ∧ Hb x = Hb y := by
+      ∃ x y, byteReduce c Hb (opening n'.queue) (diffRecords (recordView c Hb) rs₀ d) o rs =
+        some (x, y) ∧ x ≠ y ∧ Hb x = Hb y := by
   obtain ⟨lo, io⟩ := byteImport_spec accept
   rcases block_snapshot_binding (KeyOrder.digest m) inv legal en io with same | ⟨col, found, valid⟩
   · exact Or.inl same
   · exact Or.inr (snapshotCollision_bytes found valid small lo)
+
+/-- `byte_block_snapshot_binding` for the checked update. -/
+theorem byte_applyDiff?_snapshot_binding {c : RecordCodec R O}
+    {Hb : List Byte → Digest m} {η n n' S rs₀ d o rs A t}
+    (inv : NodeInv (queueHash Hb) (recordView c Hb) η n S)
+    (ok : applyDiff? (KeyOrder.digest m) (queueHash Hb) (recordView c Hb) n d = some n')
+    (en : Enumerates (recordView c Hb) n.db rs₀) (small : n'.queue.events.length < 2 ^ 64)
+    (accept : byteImport c Hb (commit (queueHash Hb) n'.queue) o rs = some (A, t)) :
+    (o = opening n'.queue ∧ A = diffSet (recordView c Hb) S n.db d ∧ t = n'.queue ∧
+        ∀ p, utxoMap (recordView c Hb) rs p = n'.db p) ∨
+      ∃ x y, byteReduce c Hb (opening n'.queue) (diffRecords (recordView c Hb) rs₀ d) o rs =
+        some (x, y) ∧ x ≠ y ∧ Hb x = Hb y := by
+  obtain ⟨legal, rfl⟩ := applyDiff?_legal inv ok
+  exact byte_block_snapshot_binding inv legal en small accept
 
 /-! ## The game form -/
 
@@ -385,13 +426,14 @@ structure SnapshotTrial (m : Nat) (R : Type) where
   right : Opening (Digest m) (Event (Digest m))
   rightRecords : List R
 
-/-- The adversary wins if both snapshots are accepted and their record sets
-differ (by `decoded_of_records` this includes differing decoded sets, and by
-`utxoMap_eq` differing outpoint maps). -/
+/-- The adversary wins if both snapshots are accepted and their openings or
+their record sets differ. By `winsGame_iff` this is exactly acceptance of both
+with different openings, decoded sets, restored states, record sets or
+outpoint maps. -/
 def SnapshotTrial.winsGame (c : RecordCodec R O) (t : SnapshotTrial m R) : Bool :=
   match byteImport c t.H t.commitment t.left t.leftRecords,
       byteImport c t.H t.commitment t.right t.rightRecords with
-  | some _, some _ => recordsDiffer t.leftRecords t.rightRecords
+  | some _, some _ => decide (t.left ≠ t.right) || recordsDiffer t.leftRecords t.rightRecords
   | _, _ => false
 
 /-- The collision challenger tests the exact byte strings returned by the
@@ -401,21 +443,51 @@ def SnapshotTrial.collision (c : RecordCodec R O) (t : SnapshotTrial m R) : Bool
   | some (x, y) => x != y && t.H x == t.H y
   | none => false
 
+/-- The win condition is the negation of the agreement clause of
+`snapshot_binding`, for two accepted snapshots. -/
+theorem SnapshotTrial.winsGame_iff (c : RecordCodec R O) (t : SnapshotTrial m R) :
+    t.winsGame c = true ↔ ∃ A s B u,
+      byteImport c t.H t.commitment t.left t.leftRecords = some (A, s) ∧
+      byteImport c t.H t.commitment t.right t.rightRecords = some (B, u) ∧
+      (t.left ≠ t.right ∨ A ≠ B ∨ s ≠ u ∨ (¬ ∀ x, x ∈ t.leftRecords ↔ x ∈ t.rightRecords) ∨
+        utxoMap (recordView c t.H) t.leftRecords ≠ utxoMap (recordView c t.H) t.rightRecords) := by
+  unfold SnapshotTrial.winsGame
+  constructor
+  · intro win
+    cases ha : byteImport c t.H t.commitment t.left t.leftRecords with
+    | none => simp [ha] at win
+    | some ra =>
+      cases hb : byteImport c t.H t.commitment t.right t.rightRecords with
+      | none => simp [ha, hb] at win
+      | some rb =>
+        obtain ⟨A, s⟩ := ra
+        obtain ⟨B, u⟩ := rb
+        simp only [ha, hb, Bool.or_eq_true, decide_eq_true_eq] at win
+        refine ⟨A, s, B, u, rfl, rfl, ?_⟩
+        rcases win with d | d
+        · exact Or.inl d
+        · exact Or.inr (Or.inr (Or.inr (Or.inl ((recordsDiffer_iff _ _).mp d))))
+  · rintro ⟨A, s, B, u, ha, hb, differ⟩
+    simp only [ha, hb, Bool.or_eq_true, decide_eq_true_eq]
+    by_cases eq : t.left = t.right
+    · refine Or.inr ((recordsDiffer_iff _ _).mpr fun same => ?_)
+      obtain ⟨oa, ma⟩ := importSnapshot_spec.mp (byteImport_spec ha).2
+      obtain ⟨ob, mb⟩ := importSnapshot_spec.mp (byteImport_spec hb).2
+      rw [eq, ob] at oa
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj oa)
+      rcases differ with d | d | d | d | d
+      · exact d eq
+      · exact d rfl
+      · exact d rfl
+      · exact d same
+      · exact d (utxoMap_eq ma mb same)
+    · exact Or.inl eq
+
 theorem SnapshotTrial.reduce (c : RecordCodec R O) (t : SnapshotTrial m R)
     (win : t.winsGame c = true) : t.collision c = true := by
-  unfold SnapshotTrial.winsGame at win
-  cases ha : byteImport c t.H t.commitment t.left t.leftRecords with
-  | none => simp [ha] at win
-  | some ra =>
-    cases hb : byteImport c t.H t.commitment t.right t.rightRecords with
-    | none => simp [ha, hb] at win
-    | some rb =>
-      obtain ⟨A, s⟩ := ra
-      obtain ⟨B, u⟩ := rb
-      simp only [ha, hb] at win
-      obtain ⟨x, y, out, ne, eq⟩ := byte_snapshot_binding ha hb
-        (Or.inr (Or.inl ((recordsDiffer_iff _ _).mp win)))
-      simp [SnapshotTrial.collision, out, ne, eq]
+  obtain ⟨A, s, B, u, ha, hb, differ⟩ := (t.winsGame_iff c).mp win
+  obtain ⟨x, y, out, ne, eq⟩ := byte_snapshot_binding ha hb differ
+  simp [SnapshotTrial.collision, out, ne, eq]
 
 /-- Advantage transfer for any exact joint law, in the paper's form. -/
 theorem snapshot_negligible (c : RecordCodec R O) (law : (m : Nat) → OutcomeLaw (SnapshotTrial m R))
@@ -423,48 +495,88 @@ theorem snapshot_negligible (c : RecordCodec R O) (law : (m : Nat) → OutcomeLa
     LawNegligible law (fun _ => SnapshotTrial.winsGame c) :=
   law_negligible_of_reduction (fun _ => SnapshotTrial.reduce c) cr
 
-/-! ## A Kaspa-shaped UTXO record -/
+/-! ## A Kaspa-shaped UTXO record
+
+The fields follow rusty-kaspa master at commit `68cf8a51` (2026-11-29):
+`TransactionOutpoint { transaction_id: Hash, index: u32 }` in
+`consensus/core/src/tx.rs`, and `UtxoEntry { amount: u64, script_public_key:
+ScriptPublicKey, block_daa_score: u64, is_coinbase: bool, covenant_id:
+Option<Hash> }` in `consensus/core/src/utxo/utxo_entry.rs`, with
+`ScriptPublicKey { version: u16, script }` in
+`consensus/core/src/tx/script_public_key.rs`. -/
 
 /-- An outpoint: a 32-byte transaction id and a 32-bit output index. -/
 structure Outpoint where
-  txid : Digest 32
+  transactionId : Digest 32
   index : BitVec 32
   deriving DecidableEq
 
-/-- The fields of a Kaspa UTXO entry with its outpoint. -/
+/-- A script public key: a 16-bit version and a script of any length. -/
+structure ScriptPublicKey where
+  version : BitVec 16
+  script : List Byte
+  deriving DecidableEq
+
+/-- The fields of rusty-kaspa's `UtxoEntry`, with the entry's outpoint. -/
 structure UtxoEntry where
   outpoint : Outpoint
   amount : BitVec 64
-  scriptVersion : BitVec 16
-  script : List Byte
-  daaScore : BitVec 64
-  coinbase : Bool
+  scriptPublicKey : ScriptPublicKey
+  blockDaaScore : BitVec 64
+  isCoinbase : Bool
+  covenantId : Option (Digest 32)
   deriving DecidableEq
 
-/-- Fixed-width little-endian fields, then the length-prefixed script last.
-This field order is a proposal and is not claimed to match rusty-kaspa. -/
+/-- `0x00` for `none`, `0x01` followed by the 32 bytes for `some`. -/
+def encodeCovenant : Option (Digest 32) → List Byte
+  | none => [0#8]
+  | some h => 1#8 :: h.bytes
+
+theorem encodeCovenant_append_inj {a b : Option (Digest 32)} {r r' : List Byte}
+    (h : encodeCovenant a ++ r = encodeCovenant b ++ r') : a = b ∧ r = r' := by
+  cases a with
+  | none =>
+    cases b with
+    | none => exact ⟨rfl, (List.cons.inj h).2⟩
+    | some y => exact absurd (List.cons.inj h).1 (by decide)
+  | some x =>
+    cases b with
+    | none => exact absurd (List.cons.inj h).1 (by decide)
+    | some y =>
+      obtain ⟨hx, hr⟩ := List.append_inj (List.cons.inj h).2 (by rw [x.size, y.size])
+      exact ⟨congrArg some (Digest.eq_of_bytes hx), hr⟩
+
+/-- Outpoint (transaction id, u32 index), amount (u64), script version (u16),
+block DAA score (u64), coinbase flag (one byte), covenant id (`0x00`, or
+`0x01` and 32 bytes), then the script with a u64 length prefix. Integers are
+little-endian. This byte layout is a proposal; it is not rusty-kaspa's
+serialization, which places the script before the DAA score. The script is
+last so that the encoding is injective without a bound on its length. -/
 def UtxoEntry.encode (u : UtxoEntry) : List Byte :=
-  u.outpoint.txid.bytes ++ (leBytes 4 u.outpoint.index.toNat ++ (leBytes 8 u.daaScore.toNat ++
-    (signByte u.coinbase :: (leBytes 8 u.amount.toNat ++ (leBytes 2 u.scriptVersion.toNat ++
-      (leBytes 8 u.script.length ++ u.script))))))
+  u.outpoint.transactionId.bytes ++ (leBytes 4 u.outpoint.index.toNat ++
+    (leBytes 8 u.amount.toNat ++ (leBytes 2 u.scriptPublicKey.version.toNat ++
+      (leBytes 8 u.blockDaaScore.toNat ++ (signByte u.isCoinbase :: (encodeCovenant u.covenantId ++
+        (leBytes 8 u.scriptPublicKey.script.length ++ u.scriptPublicKey.script)))))))
 
 theorem UtxoEntry.encode_injective (u v : UtxoEntry) (h : u.encode = v.encode) : u = v := by
-  obtain ⟨⟨tx, ix⟩, am, ver, sc, daa, cb⟩ := u
-  obtain ⟨⟨tx', ix'⟩, am', ver', sc', daa', cb'⟩ := v
+  obtain ⟨⟨tx, ix⟩, am, ⟨ver, sc⟩, daa, cb, cov⟩ := u
+  obtain ⟨⟨tx', ix'⟩, am', ⟨ver', sc'⟩, daa', cb', cov'⟩ := v
   simp only [UtxoEntry.encode] at h
   obtain ⟨htx, h⟩ := List.append_inj h (by rw [tx.size, tx'.size])
   obtain ⟨hix, h⟩ := List.append_inj h (by simp)
-  obtain ⟨hdaa, h⟩ := List.append_inj h (by simp)
-  obtain ⟨hcb, h⟩ := List.cons.inj h
   obtain ⟨ham, h⟩ := List.append_inj h (by simp)
   obtain ⟨hver, h⟩ := List.append_inj h (by simp)
+  obtain ⟨hdaa, h⟩ := List.append_inj h (by simp)
+  obtain ⟨hcb, h⟩ := List.cons.inj h
+  obtain ⟨hcov, h⟩ := encodeCovenant_append_inj h
   obtain ⟨_, hsc⟩ := List.append_inj h (by simp)
   cases Digest.eq_of_bytes htx
   cases bitVec_bytes_inj (by decide) hix
-  cases bitVec_bytes_inj (by decide) hdaa
-  cases signByte_inj hcb
   cases bitVec_bytes_inj (by decide) ham
   cases bitVec_bytes_inj (by decide) hver
+  cases bitVec_bytes_inj (by decide) hdaa
+  cases signByte_inj hcb
+  cases hcov
   cases hsc
   rfl
 

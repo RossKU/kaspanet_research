@@ -29,6 +29,12 @@ Main results:
   two record digests.
 * `wire_snapshot_binding`: the same statement for the paper's bit-level
   verifier `Wire.verify`, ending in a collision of `H` on bit strings.
+
+At this typed level the queue hash `H` and the record digest `V.rid` are
+separate functions, so the record branch is a collision of `V.rid`, not of
+`H`. A collision of one hash function is obtained when both are derived from
+it: `wire_snapshot_binding` here (`rid u = H (enc u)`) and
+`byte_snapshot_binding` in `Kaspa/Encoding.lean`.
 -/
 
 namespace QuHash.Kaspa
@@ -265,7 +271,10 @@ theorem recordCollision_spec {V : RecordView R O α} {S rs rs'} (h : RecordsMatc
         simpa using List.find?_eq_none.mp f2 u hu
       exact absurd (fun u => ⟨sub u, sup u⟩) differ
 
-/-- The output of the snapshot extractor. -/
+/-- The output of the snapshot extractor. A `record` output is valid when the
+two records are distinct and have the same `V.rid`; it is a collision of the
+record digest, which is a collision of a hash function only for views of the
+form `rid u = G (enc u)` with injective `enc` (`wireView`, `recordView`). -/
 inductive SnapshotCollision (D E R : Type) where
   | queue (pair : Input D E × Input D E)
   | record (left right : R)
@@ -303,16 +312,19 @@ theorem snapshot_binding {H : Hash α D} {V : RecordView R O α} {C : D}
   · obtain ⟨p, found, coll⟩ := accepted_openings_collision oa ob eq
     exact Or.inr ⟨.queue p, by simp [extractSnapshot, eq, found], coll⟩
 
-/-- The binding game's win conditions: different decoded sets, different
-record sets, or different outpoint maps. Each yields a collision. -/
+/-- The binding game's win conditions: different openings, decoded sets,
+restored states, record sets or outpoint maps. Each yields a collision. This
+is the negation of the agreement clause of `snapshot_binding`. -/
 theorem snapshot_binding_differ {H : Hash α D} {V : RecordView R O α} {C : D}
     {a b : Opening D (Event α)} {rs rs' : List R} {A B s t}
     (ha : importSnapshot H V C a rs = some (A, s)) (hb : importSnapshot H V C b rs' = some (B, t))
-    (differ : A ≠ B ∨ (¬ ∀ u, u ∈ rs ↔ u ∈ rs') ∨ utxoMap V rs ≠ utxoMap V rs') :
+    (differ : a ≠ b ∨ A ≠ B ∨ s ≠ t ∨ (¬ ∀ u, u ∈ rs ↔ u ∈ rs') ∨ utxoMap V rs ≠ utxoMap V rs') :
     ∃ c, extractSnapshot H V a rs b rs' = some c ∧ c.Valid H V := by
-  rcases snapshot_binding ha hb with ⟨_, sets, _, same, maps⟩ | found
-  · rcases differ with d | d | d
+  rcases snapshot_binding ha hb with ⟨op, sets, st, same, maps⟩ | found
+  · rcases differ with d | d | d | d | d
+    · exact absurd op d
     · exact absurd sets d
+    · exact absurd st d
     · exact absurd same d
     · exact absurd maps d
   · exact found
@@ -377,25 +389,45 @@ theorem honest_wireSnapshot {H : Bits → Key bits} {enc : R → Bits} {op : R �
   simp [wireSnapshot, Wire.honest_verify hist, c]
 
 /-- **Bit-level snapshot binding.** With an injective record encoding, two
-accepted snapshots for one commitment whose decoded sets or record sets
-differ give two distinct bit strings with equal `H`. -/
+snapshots accepted for one commitment agree on the frame, the decoded set, the
+restored state, the record set and the outpoint map, or `wireReduce` returns
+two distinct bit strings with equal `H`. -/
 theorem wire_snapshot_binding {H : Bits → Key bits} {enc : R → Bits} {op : R → O}
     (encInj : ∀ u v, enc u = enc v → u = v) {C left right rs rs' A B s t}
     (ha : wireSnapshot bits H enc op C left rs = some (A, s))
-    (hb : wireSnapshot bits H enc op C right rs' = some (B, t))
-    (differ : A ≠ B ∨ ¬ ∀ u, u ∈ rs ↔ u ∈ rs') :
-    ∃ x y, wireReduce bits H enc op left rs right rs' = some (x, y) ∧ x ≠ y ∧ H x = H y := by
+    (hb : wireSnapshot bits H enc op C right rs' = some (B, t)) :
+    (left = right ∧ A = B ∧ s = t ∧ (∀ u, u ∈ rs ↔ u ∈ rs') ∧
+        utxoMap (wireView bits H enc op) rs = utxoMap (wireView bits H enc op) rs') ∨
+      ∃ x y, wireReduce bits H enc op left rs right rs' = some (x, y) ∧ x ≠ y ∧ H x = H y := by
   obtain ⟨va, ma⟩ := wireSnapshot_spec ha
   obtain ⟨vb, mb⟩ := wireSnapshot_spec hb
   by_cases eq : left = right
   · subst eq
     rw [va] at vb
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj vb)
-    have same : ¬ ∀ u, u ∈ rs ↔ u ∈ rs' := differ.resolve_left (fun d => d rfl)
-    obtain ⟨u, v, found, ne, rid⟩ := recordCollision_spec ma mb same
-    exact ⟨enc u, enc v, by simp [wireReduce, found], fun e => ne (encInj u v e), rid⟩
+    by_cases same : ∀ u, u ∈ rs ↔ u ∈ rs'
+    · exact Or.inl ⟨rfl, rfl, rfl, same, utxoMap_eq ma mb same⟩
+    · obtain ⟨u, v, found, ne, rid⟩ := recordCollision_spec ma mb same
+      exact Or.inr ⟨enc u, enc v, by simp [wireReduce, found], fun e => ne (encInj u v e), rid⟩
   · obtain ⟨x, y, out, ne, coll⟩ := Wire.distinct_accepted_reduce va vb eq
-    exact ⟨x, y, by simp [wireReduce, eq, out], ne, coll⟩
+    exact Or.inr ⟨x, y, by simp [wireReduce, eq, out], ne, coll⟩
+
+/-- The win-condition form of `wire_snapshot_binding`. -/
+theorem wire_snapshot_binding_differ {H : Bits → Key bits} {enc : R → Bits} {op : R → O}
+    (encInj : ∀ u v, enc u = enc v → u = v) {C left right rs rs' A B s t}
+    (ha : wireSnapshot bits H enc op C left rs = some (A, s))
+    (hb : wireSnapshot bits H enc op C right rs' = some (B, t))
+    (differ : left ≠ right ∨ A ≠ B ∨ s ≠ t ∨ (¬ ∀ u, u ∈ rs ↔ u ∈ rs') ∨
+      utxoMap (wireView bits H enc op) rs ≠ utxoMap (wireView bits H enc op) rs') :
+    ∃ x y, wireReduce bits H enc op left rs right rs' = some (x, y) ∧ x ≠ y ∧ H x = H y := by
+  rcases wire_snapshot_binding encInj ha hb with ⟨fr, sets, st, same, maps⟩ | found
+  · rcases differ with d | d | d | d | d
+    · exact absurd fr d
+    · exact absurd sets d
+    · exact absurd st d
+    · exact absurd same d
+    · exact absurd maps d
+  · exact found
 
 end WireLevel
 
