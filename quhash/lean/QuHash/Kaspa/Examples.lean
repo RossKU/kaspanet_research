@@ -1,14 +1,6 @@
 import QuHash.Kaspa.Rollback
 import QuHash.Kaspa.Encoding
 
-/-! # Regression examples
-
-A toy instance on `Nat` keys (the hash is not collision resistant; it only
-makes the statements concrete). Records are pairs `(outpoint, amount)` with
-digest `1000 * outpoint + amount`. The examples check that the diffs an
-earlier version of `applyDiff` accepted without a check are now rejected by
-`applyDiff?`, and that a spend removes the database's record. -/
-
 namespace QuHash.Kaspa.Examples
 
 open Auth
@@ -62,11 +54,6 @@ def S2 : Nat → Bool := diffSet V (diffSet V (fun _ => false) n0.db d1) n1.db d
 theorem inv2 : NodeInv H V (diffEvents ord V n0.db d1 ++ diffEvents ord V n1.db d2) n2 S2 :=
   applyDiff_correct ord H V inv1 legal2
 
-/-! ### Spending reads the record from the database
-
-The diff names the outpoint `2`. The removed digest is that of the record in
-the database, `(2, 7)`, so `2007` is no longer live after the block. -/
-
 def spend2 : Diff Rec Nat := ⟨[2], []⟩
 
 example : spentRecords n2.db spend2 = [(2, 7)] := by decide
@@ -85,8 +72,6 @@ example : (applyDiff ord H V n2 spend2).db 2 = none := by
     rcases (applyDiff?_db ord H V inv2 spend2_ok 2 u).mp h with ⟨hu, _⟩ | ⟨_, hs⟩
     · simp [spend2] at hu
     · simp [spend2] at hs
-
-/-! ### Diffs that are now rejected -/
 
 /-- Creating a record over the live outpoint `3`. -/
 def createOverLive : Diff Rec Nat := ⟨[], [(3, 1)]⟩
@@ -107,11 +92,9 @@ def spendAbsent : Diff Rec Nat := ⟨[1], []⟩
 
 example : applyDiff? ord H V n2 spendAbsent = none := (applyDiff?_rejected (ord := ord) (H := H) (by decide)).1
 
-/-- A raw block that creates over a live outpoint is rejected as well. -/
 example : checkBlock V n2 ⟨[], [(2, 3)]⟩ = false := by decide
 
-/-- A raw block that creates and spends outpoint `5` nets to nothing at that
-outpoint. -/
+/-- Creating and spending outpoint `5` in one block nets to nothing there. -/
 example : (Block.net V ⟨[5, 2], [(5, 1)]⟩).spent = [2] ∧
     (Block.net V ⟨[5, 2], [(5, 1)]⟩).created = [] := by decide
 

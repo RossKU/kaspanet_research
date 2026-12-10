@@ -1,42 +1,5 @@
 import QuHash.Kaspa.Block
 
-/-! # Rollback: per-block undo journals and reorgs
-
-A MuHash state has constant size. A QuHash state holds the whole queue, so a
-node that must follow reorgs keeps an undo journal per block. This file
-defines the journal produced while applying a block and proves that undoing
-it restores the previous node state exactly: the paper's full queue state
-(head, events, tail, length and the minus-count index) and the UTXO database.
-
-The queue journal has one entry per endpoint action of the paper's updater
-(`Cost.updatePlan`). An `appended` entry records the appended event and the
-previous tail and length. A `consumed` entry records the event taken from the
-head, the previous head, the previous length and the previous minus count of
-its key. A rotation is a `consumed` entry followed by an `appended` entry.
-Hashes are not inverted: the previous head and tail are stored. With these
-fields the undo is exact for every state, without assuming the consistency
-invariant. The database journal stores the previous value at each touched
-outpoint.
-
-Main results:
-
-* `undoEntry_perform`: one action is undone exactly.
-* `undo_applyDiff`, `undo_applyBlock`: `undo (apply n d) journal = n`.
-* `journal_size`, `blockJournal_size`: at most `13·|R| + |A|` queue entries
-  and `|R| + |A|` database entries. The constant 13 is the paper's per-edit
-  bound (`Cost.worstCaseUpdate`: one append plus at most six inspections,
-  each a pop and possibly a rotation append).
-* `undoChain_applyChainJ`, `undo_suffix`: undoing `k` journals returns to the
-  common ancestor.
-* `reorg_eq`, `reorg_suffix`: undoing `k` blocks and applying `k'` others
-  equals applying the new chain from the common ancestor, including the new
-  journals. `reorg_inv`, `reorg_enumerates`, `reorg_snapshot_binding`: the
-  node invariant, an enumeration of the database and snapshot binding after a
-  legal reorg.
-* `applyChainJ?`, `reorg?`: the same with each block checked by `checkBlock`;
-  `undo_applyChainJ?`, `reorg?_eq`, `reorg?_inv`.
--/
-
 namespace QuHash.Kaspa
 
 open Auth Binding
@@ -181,8 +144,6 @@ theorem eventsJ_length (H : Hash α D) (s : State α D) (es : List (Event α)) :
 
 end Queue
 
-/-! ## Node journals -/
-
 /-- The undo journal of one block. -/
 structure Journal (R O α D : Type) where
   queue : List (Entry α D)
@@ -224,8 +185,7 @@ theorem applyDiffJ_fst (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O �
     (n : Node R O α D) (d : Diff R O) : (applyDiffJ ord H V n d).1 = applyDiff ord H V n d := by
   simp only [applyDiffJ, applyDiff, eventsJ_fst]
 
-/-- **Exact undo.** Undoing the journal of a diff restores the full previous
-node state, including the queue's minus-count index and the database. No
+/-- Undoing the journal of a diff restores the full previous node state. No
 legality or consistency hypothesis is needed. -/
 theorem undo_applyDiff (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     (n : Node R O α D) (d : Diff R O) :
@@ -272,10 +232,8 @@ theorem diffEvents_cost (ord : KeyOrder α) (V : RecordView R O α) (db : O → 
     | cons x l ih => simp only [List.cons_append, List.sum_cons, ih]; omega
   rw [diffEvents, List.map_append, app, minus, plus, hs, hc]
 
-/-- **Journal size.** At most `13·|R| + |A|` queue entries and exactly
-`|R| + |A|` database entries. A queue entry holds one event, one digest and
-one or two natural numbers; a database entry holds one outpoint and one
-optional record. -/
+/-- At most `13·|R| + |A|` queue entries and exactly `|R| + |A|` database
+entries. -/
 theorem journal_size (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     (n : Node R O α D) (d : Diff R O) :
     let j := (applyDiffJ ord H V n d).2
@@ -287,8 +245,6 @@ theorem journal_size (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
   have le : (spentRecords n.db d).length ≤ d.spent.length := List.length_filterMap_le _ _
   simp only [applyDiffJ]
   omega
-
-/-! ## Blocks, chains and reorgs -/
 
 section Chains
 
@@ -378,8 +334,8 @@ def reorg (tip : Node R O α D) (js : List (Journal R O α D)) (newBlocks : List
     Node R O α D × List (Journal R O α D) :=
   applyChainJ ord H V (undoChain tip js) newBlocks
 
-/-- **Reorg.** Undoing the `k` old blocks and applying `k'` new ones gives the
-node state and journals of applying the new chain from the common ancestor. -/
+/-- Undoing the `k` old blocks and applying `k'` new ones gives the node
+state and journals of applying the new chain from the common ancestor. -/
 theorem reorg_eq (anc : Node R O α D) (old new : List (Block R O)) :
     reorg ord H V (applyChainJ ord H V anc old).1 (applyChainJ ord H V anc old).2 new =
       applyChainJ ord H V anc new := by
@@ -420,9 +376,7 @@ theorem applyChain_enumerates {n : Node R O α D} {bs : List (Block R O)} {rs : 
   | nil => exact en
   | cons here _ ih => exact ih (enumerates_applyDiff ord H V here.net en)
 
-/-- After a reorg to a legal new chain, the node invariant holds. With
-`reorg_enumerates`, the snapshot results of `Block.lean` apply
-(`reorg_snapshot_binding`). -/
+/-- After a reorg to a legal new chain, the node invariant holds. -/
 theorem reorg_inv (anc : Node R O α D) (old new : List (Block R O)) {η S}
     (inv : NodeInv H V η anc S) (legal : ChainLegal ord H V anc new) :
     ∃ η' S', NodeInv H V η'
@@ -440,9 +394,8 @@ theorem reorg_enumerates (anc : Node R O α D) (old new : List (Block R O)) {rs 
   rw [reorg_eq, applyChainJ_fst]
   exact applyChain_enumerates ord H V legal en
 
-/-- **Binding after a reorg.** A snapshot accepted at the commitment of the
-node after a legal reorg is that node's state and database, or the extractor
-run against the honest snapshot returns a collision. -/
+/-- A snapshot accepted at the commitment of the node after a legal reorg is
+that node's state and database, or a collision is extracted. -/
 theorem reorg_snapshot_binding [DecidableEq R] [DecidableEq D] (anc : Node R O α D)
     (old new : List (Block R O)) {η S rs o rs' A t} (inv : NodeInv H V η anc S)
     (legal : ChainLegal ord H V anc new) (en : Enumerates V anc.db rs)
@@ -459,16 +412,10 @@ theorem reorg_snapshot_binding [DecidableEq R] [DecidableEq D] (anc : Node R O �
   · exact Or.inl ⟨eo, et, maps⟩
   · exact Or.inr found
 
-/-! ### Checked chains and reorgs
-
-The node checks each block with `checkBlock` before applying it. A chain is
-accepted only if every block passes against the node it is applied to. -/
-
 /-- The checked block update with its journal. -/
 def applyBlockJ? (n : Node R O α D) (b : Block R O) : Option (Node R O α D × Journal R O α D) :=
   if checkBlock V n b then some (applyBlockJ ord H V n b) else none
 
-/-- **Exact undo, checked.** -/
 theorem undo_applyBlockJ? {n n' : Node R O α D} {b : Block R O} {j : Journal R O α D}
     (ok : applyBlockJ? ord H V n b = some (n', j)) :
     applyBlock? ord H V n b = some n' ∧ undoDiff n' j = n := by
@@ -490,7 +437,6 @@ def applyChainJ? : Node R O α D → List (Block R O) → Option (Node R O α D 
       (applyChainJ? (applyBlockJ ord H V n b).1 bs).map fun r => (r.1, (applyBlockJ ord H V n b).2 :: r.2)
     else none
 
-/-- An accepted checked chain is the unchecked chain. -/
 theorem applyChainJ?_eq {n : Node R O α D} {bs : List (Block R O)} {r}
     (ok : applyChainJ? ord H V n bs = some r) : r = applyChainJ ord H V n bs := by
   induction bs generalizing n r with
@@ -508,7 +454,6 @@ theorem applyChainJ?_eq {n : Node R O α D} {bs : List (Block R O)} {r}
         rw [← Option.some.inj ok, ih h]
         rfl
 
-/-- An accepted checked chain is legal. -/
 theorem applyChainJ?_legal {n : Node R O α D} {bs : List (Block R O)} {r η S}
     (inv : NodeInv H V η n S) (ok : applyChainJ? ord H V n bs = some r) : ChainLegal ord H V n bs := by
   induction bs generalizing n r η S with
@@ -526,7 +471,6 @@ theorem applyChainJ?_legal {n : Node R O α D} {bs : List (Block R O)} {r η S}
         rw [(undo_applyBlock ord H V n b).1] at h
         exact .cons legal (ih (applyBlock_correct ord H V inv legal).1 h)
 
-/-- **Exact undo of a checked chain.** -/
 theorem undo_applyChainJ? {n n' : Node R O α D} {bs : List (Block R O)} {js}
     (ok : applyChainJ? ord H V n bs = some (n', js)) : undoChain n' js = n := by
   have e := applyChainJ?_eq ord H V ok
@@ -541,17 +485,15 @@ def reorg? (tip : Node R O α D) (js : List (Journal R O α D)) (newBlocks : Lis
     Option (Node R O α D × List (Journal R O α D)) :=
   applyChainJ? ord H V (undoChain tip js) newBlocks
 
-/-- **Reorg, checked.** If the old chain was accepted from the ancestor, the
-checked reorg gives exactly the checked application of the new chain from the
-ancestor. -/
+/-- If the old chain was accepted from the ancestor, the checked reorg is the
+checked application of the new chain from the ancestor. -/
 theorem reorg?_eq {anc tip : Node R O α D} {old : List (Block R O)} {js}
     (hold : applyChainJ? ord H V anc old = some (tip, js)) (new : List (Block R O)) :
     reorg? ord H V tip js new = applyChainJ? ord H V anc new := by
   simp only [reorg?, undo_applyChainJ? ord H V hold]
 
-/-- **Invariant after a checked reorg.** The node after an accepted reorg is
-the new chain applied to the ancestor, it satisfies the node invariant, and an
-enumeration of the ancestor's database is carried to it. -/
+/-- The node after an accepted reorg is the new chain applied to the ancestor,
+satisfies the node invariant, and carries an enumeration of the database. -/
 theorem reorg?_inv {anc tip n' : Node R O α D} {old new : List (Block R O)} {js js'} {η S rs}
     (inv : NodeInv H V η anc S) (en : Enumerates V anc.db rs)
     (hold : applyChainJ? ord H V anc old = some (tip, js))

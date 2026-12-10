@@ -1,43 +1,5 @@
 import QuHash.Kaspa.Records
 
-/-! # Block-level update
-
-The paper models one linear sequence of edits. A Kaspa node applies a block's
-UTXO diff at once. This file fixes one canonical order for the queue events of
-a diff and proves the per-block guarantees from the paper's per-edit results.
-
-**Modeling choice (ours, not Kaspa consensus).** A diff `(R, A)` names the
-spent outpoints `R` and the created records `A`. The record removed at a spent
-outpoint is the one in the node's database. The diff is applied as all
-removals `-x` with `x` in ascending key order, then all insertions `+x` in
-ascending key order, where the key of a record `u` is its queue element
-`V.rid u` and the order is a `KeyOrder` on keys (for `BitVec` keys: numeric
-order of the big-endian value). A created record whose outpoint is spent in
-the same block is netted out (`Block.net`): it contributes no queue event and
-is never written to the UTXO database.
-
-Main results:
-
-* `diffEvents_perm`, `applyDiff_perm`, `applyDiff_sets`: the result depends
-  only on the previous node state and on `R`, `A` as sets.
-* `applyDiff_db`: the new database is `(db \ R) ∪ A` at the outpoint level.
-* `applyDiff_correct`: under `DiffLegal`, the node invariant (paper `History`
-  plus database consistency) is preserved, and the decoded set becomes
-  `diffSet V S db d = (S \ rid db[R]) ∪ rid A`.
-* `applyDiff_queue`: the queue invariants after a block, including the
-  length bound `≤ 2n` (`QuHash.queue_length`).
-* `node_snapshot_complete`, `node_snapshot_binding`, `block_snapshot_binding`:
-  completeness and binding of the record-level snapshot after a block.
-* `checkDiff_iff`, `applyDiff?`: the executable check decides `DiffLegal`
-  under the node invariant, and the checked update returns `none` on a diff
-  that fails it. `applyDiff?_correct`, `applyDiff?_db`, `applyDiff?_queue`,
-  `applyDiff?_perm`, `applyDiff?_sets`, `applyDiff?_snapshot_binding` restate
-  the results above for the checked update; `applyDiff?_getD_inv` says that
-  no submitted diff breaks the invariant.
-* `applyBlock_correct`, `applyBlock_perm`, `net_drops_intra`, `checkBlock_iff`,
-  `applyBlock?_correct`: raw blocks with intra-block create-and-spend.
--/
-
 namespace QuHash.Kaspa
 
 open Auth Binding
@@ -71,7 +33,6 @@ theorem sort_perm (xs : List α) : (ord.sort xs).Perm xs := List.mergeSort_perm 
 theorem sort_sorted (xs : List α) : (ord.sort xs).Pairwise (fun a b => ord.le a b = true) :=
   List.sorted_mergeSort ord.trans ord.total xs
 
-/-- Two sorted permutations of each other are equal. -/
 theorem sorted_perm_eq {l l' : List α} (hl : l.Pairwise (fun a b => ord.le a b = true))
     (hl' : l'.Pairwise (fun a b => ord.le a b = true)) (p : l.Perm l') : l = l' := by
   induction l generalizing l' with
@@ -190,8 +151,6 @@ def diffSet (V : RecordView R O α) (S : α → Bool) (db : O → Option R) (d :
   fun x => decide (x ∈ d.created.map V.rid) ||
     (S x && !decide (x ∈ (spentRecords db d).map V.rid))
 
-/-! ## Order independence -/
-
 omit [DecidableEq O] [DecidableEq α] in
 theorem diffEvents_perm (ord : KeyOrder α) (V : RecordView R O α) (db : O → Option R)
     {d d' : Diff R O} (hs : d.spent.Perm d'.spent) (hc : d.created.Perm d'.created) :
@@ -209,9 +168,8 @@ private theorem utxoMap_perm (V : RecordView R O α) {l l' : List R} (p : l.Perm
   change utxoMap V l q = some u ↔ utxoMap V l' q = some u
   rw [utxoMap, utxoMap, find_key_spec h, find_key_spec h', p.mem_iff]
 
-/-- **Order independence.** The node state after a diff depends only on the
-previous node state and on the lists of spent outpoints and created records up
-to permutation. Unique outpoints among created records are part of legality. -/
+/-- The node state after a diff depends only on the previous state and on the
+spent and created lists up to permutation. -/
 theorem applyDiff_perm (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     (n : Node R O α D) {d d' : Diff R O} (hs : d.spent.Perm d'.spent)
     (hc : d.created.Perm d'.created) (unique : (d.created.map V.outpoint).Nodup) :
@@ -221,7 +179,7 @@ theorem applyDiff_perm (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O �
   funext q
   simp only [insertRecords, removeOutpoints, utxoMap_perm V hc unique, hs.mem_iff]
 
-/-- **Set dependence.** For duplicate-free lists only the sets matter. -/
+/-- For duplicate-free lists only the sets matter. -/
 theorem applyDiff_sets [DecidableEq R] (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     (n : Node R O α D) {d d' : Diff R O} (ns : d.spent.Nodup) (ns' : d'.spent.Nodup)
     (nc : d.created.Nodup) (nc' : d'.created.Nodup)
@@ -233,8 +191,6 @@ theorem applyDiff_sets [DecidableEq R] (ord : KeyOrder α) (H : Hash α D) (V : 
     (perm_of_nodup_of_mem nc nc' sameCreated) unique
 
 end Apply
-
-/-! ## Legality and the node invariant -/
 
 /-- Legality of a netted diff against the database: spent outpoints are
 distinct and present in the database; created records have fresh distinct
@@ -320,7 +276,6 @@ private theorem legal_plus (xs : List α) (S : α → Bool) (nd : xs.Nodup)
     simpa [editSet, ne] using dead y (List.mem_cons_of_mem _ hy)
 
 omit [DecidableEq O] in
-/-- A legal continuation extends a paper history. -/
 theorem history_extend {H : Hash α D} {η s S} (hist : History H η s S) (δ : List (Event α))
     (legal : LegalFrom S δ) : History H (η ++ δ) (δ.foldl (step H) s) (δ.foldl editSet S) := by
   induction δ generalizing η s S with
@@ -339,7 +294,6 @@ theorem diffEvents_set (ord : KeyOrder α) (V : RecordView R O α) (S : α → B
   cases S x <;> cases decide (x ∈ d.created.map V.rid) <;> simp
 
 omit [DecidableEq O] [DecidableEq α] in
-/-- Distinct keys after a partial lookup, from injectivity on the keys hit. -/
 theorem nodup_filterMap_map {f : O → Option R} {g : R → α} {l : List O} (nd : l.Nodup)
     (inj : ∀ p ∈ l, ∀ q ∈ l, ∀ u v, f p = some u → f q = some v → g u = g v → p = q) :
     ((l.filterMap f).map g).Nodup := by
@@ -360,8 +314,6 @@ theorem nodup_filterMap_map {f : O → Option R} {g : R → α} {l : List O} (nd
       exact nd.1 (same ▸ hq)
 
 omit [DecidableEq O] in
-/-- Under the invariant, a live digest is a spent digest exactly when its
-record sits at a spent outpoint. -/
 theorem spent_rid_iff {H : Hash α D} {V : RecordView R O α} {η n S}
     (inv : NodeInv H V η n S) (spent : List O) {p : O} {u : R} (hu : n.db p = some u) :
     V.rid u ∈ (spent.filterMap n.db).map V.rid ↔ p ∈ spent := by
@@ -376,8 +328,8 @@ theorem spent_rid_iff {H : Hash α D} {V : RecordView R O α} {η n S}
   · intro hp
     exact List.mem_map_of_mem (List.mem_filterMap.mpr ⟨p, hp, hu⟩)
 
-/-- Record-level effect: the new database is the old one without the spent
-outpoints, plus the created records. -/
+/-- The new database is the old one without the spent outpoints, plus the
+created records. -/
 theorem applyDiff_db (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     {n : Node R O α D} {d : Diff R O} (legal : DiffLegal V n.db d) (p : O) (u : R) :
     (applyDiff ord H V n d).db p = some u ↔
@@ -410,15 +362,13 @@ theorem applyDiff_db (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
           cases fresh
       simp [hm, hp, hdb]
 
-/-- **Per-block correctness.** A legal diff preserves the node invariant. The
-queue history is extended by the canonical events and the decoded set becomes
+/-- A legal diff preserves the node invariant, and the decoded set becomes
 `(S \ rid db[R]) ∪ rid A`. -/
 theorem applyDiff_correct (ord : KeyOrder α) (H : Hash α D)
     (V : RecordView R O α) {n : Node R O α D} {d : Diff R O} {η S} (inv : NodeInv H V η n S)
     (legal : DiffLegal V n.db d) :
     NodeInv H V (η ++ diffEvents ord V n.db d) (applyDiff ord H V n d) (diffSet V S n.db d) := by
   have db := applyDiff_db ord H V legal
-  -- spent digests: distinct and live
   have spentDigests : ((spentRecords n.db d).map V.rid).Nodup :=
     nodup_filterMap_map legal.spentNodup fun p _ q _ u v hu hv e => by
       have same := inv.digestInj p q u v hu hv e
@@ -475,9 +425,8 @@ theorem applyDiff_correct (ord : KeyOrder α) (H : Hash α D)
 
 variable [DecidableEq D]
 
-/-- The paper's queue guarantees after a legal diff: the length bound
-`≤ 2n`, the sign-alternation invariant, consistency of the cached fields and
-the minus-count index, the decoded set, and exact honest re-import. -/
+/-- The paper's queue guarantees after a legal diff, including the length
+bound `≤ 2n` and exact honest re-import. -/
 theorem applyDiff_queue (ord : KeyOrder α) (H : Hash α D)
     (V : RecordView R O α) {n : Node R O α D} {d : Diff R O} {η S} (inv : NodeInv H V η n S)
     (legal : DiffLegal V n.db d) :
@@ -489,8 +438,6 @@ theorem applyDiff_queue (ord : KeyOrder α) (H : Hash α D)
   have imp := honest_import hist
   exact ⟨queue_length hist, (importOpening_spec.mp imp).1, history_live hist,
     history_consistent hist, imp⟩
-
-/-! ## Snapshots of a node -/
 
 /-- A duplicate-free list of exactly the records in the database. -/
 def Enumerates (V : RecordView R O α) (db : O → Option R) (rs : List R) : Prop :=
@@ -541,16 +488,15 @@ theorem enumerates_applyDiff (ord : KeyOrder α) (H : Hash α D)
       · exact Or.inr ⟨(en.2 p u).mpr ⟨hu, hp⟩, by simpa [hp] using ps⟩
       · exact Or.inl ⟨hu, hp⟩
 
-/-- **Completeness for a node.** The node's opening and any enumeration of its
-database are accepted at the node's commitment. -/
+/-- The node's opening and any enumeration of its database are accepted at
+the node's commitment. -/
 theorem node_snapshot_complete [DecidableEq R] {H : Hash α D} {V : RecordView R O α}
     {η n S rs} (inv : NodeInv H V η n S) (en : Enumerates V n.db rs) :
     importSnapshot H V (commit H n.queue) (opening n.queue) rs = some (S, n.queue) :=
   honest_snapshot inv.history (enumerates_match inv en)
 
-/-- **Binding for a node.** A snapshot accepted at the node's commitment is
-the node's own state and database, or the extractor run against the honest
-snapshot returns a collision. -/
+/-- A snapshot accepted at the node's commitment is the node's own state and
+database, or a collision is extracted. -/
 theorem node_snapshot_binding [DecidableEq R] {H : Hash α D} {V : RecordView R O α}
     {η n S rs₀ o rs A t} (inv : NodeInv H V η n S) (en : Enumerates V n.db rs₀)
     (accept : importSnapshot H V (commit H n.queue) o rs = some (A, t)) :
@@ -567,9 +513,8 @@ theorem node_snapshot_binding [DecidableEq R] {H : Hash α D} {V : RecordView R 
     rw [m.utxoMap_iff, en.2]
   · exact Or.inr found
 
-/-- **Per-block binding.** After a legal diff, a snapshot accepted at the new
-header commitment equals the new node state and database, or a collision is
-extracted. -/
+/-- After a legal diff, a snapshot accepted at the new commitment is the new
+node state and database, or a collision is extracted. -/
 theorem block_snapshot_binding [DecidableEq R] (ord : KeyOrder α) {H : Hash α D}
     {V : RecordView R O α} {η n S rs₀ d o rs A t} (inv : NodeInv H V η n S)
     (legal : DiffLegal V n.db d) (en : Enumerates V n.db rs₀)
@@ -582,14 +527,6 @@ theorem block_snapshot_binding [DecidableEq R] (ord : KeyOrder α) {H : Hash α 
     (enumerates_applyDiff ord H V legal en) accept
 
 end Correct
-
-/-! ## The checked update
-
-`applyDiff` trusts its argument. A node runs `checkDiff` first: `applyDiff?`
-returns `none` on a diff that fails the check and leaves the node unchanged.
-Under the node invariant the check decides `DiffLegal` (`checkDiff_iff`), so
-every main theorem above holds for `applyDiff?` with the legality hypothesis
-replaced by acceptance. -/
 
 section Checked
 
@@ -607,7 +544,6 @@ def checkDiff (V : RecordView R O α) (n : Node R O α D) (d : Diff R O) : Bool 
       !live n.queue.events (V.rid a) || decide (V.rid a ∈ (spentRecords n.db d).map V.rid))
 
 omit [DecidableEq O] in
-/-- The live-set form of `createdNotLive`. -/
 theorem notLive_iff {H : Hash α D} {V : RecordView R O α} {η n S} (inv : NodeInv H V η n S)
     (spent : List O) (created : List R) :
     (∀ a ∈ created, live n.queue.events (V.rid a) = true →
@@ -625,7 +561,7 @@ theorem notLive_iff {H : Hash α D} {V : RecordView R O α} {η n S} (inv : Node
     · exact e ▸ (spent_rid_iff inv spent hu).mpr ps
     · exact absurd e (h a ha p u hu ps)
 
-/-- **The check decides legality** for every node satisfying the invariant. -/
+/-- The check decides legality for every node satisfying the invariant. -/
 theorem checkDiff_iff {H : Hash α D} {V : RecordView R O α} {η n S} (inv : NodeInv H V η n S)
     (d : Diff R O) : checkDiff V n d = true ↔ DiffLegal V n.db d := by
   have nl := notLive_iff inv d.spent d.created
@@ -654,8 +590,7 @@ theorem applyDiff?_eq_some {ord : KeyOrder α} {H : Hash α D} {V : RecordView R
   unfold applyDiff?
   cases checkDiff V n d <;> simp
 
-/-- **Rejection.** A diff that fails the check produces no new node, so the
-node keeps its state. -/
+/-- A diff that fails the check leaves the node unchanged. -/
 theorem applyDiff?_rejected {ord : KeyOrder α} {H : Hash α D} {V : RecordView R O α}
     {n : Node R O α D} {d : Diff R O} (h : checkDiff V n d = false) :
     applyDiff? ord H V n d = none ∧ (applyDiff? ord H V n d).getD n = n := by
@@ -682,9 +617,8 @@ theorem applyDiff?_correct (ord : KeyOrder α) (H : Hash α D) (V : RecordView R
   obtain ⟨legal, rfl⟩ := applyDiff?_legal inv ok
   exact applyDiff_correct ord H V inv legal
 
-/-- **No inconsistent state.** Whatever diff is submitted, the node after the
-checked update (the new node, or the old one on rejection) satisfies the
-invariant. -/
+/-- Whatever diff is submitted, the node after the checked update satisfies
+the invariant. -/
 theorem applyDiff?_getD_inv (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     {n : Node R O α D} {η S} (inv : NodeInv H V η n S) (d : Diff R O) :
     ∃ η' S', NodeInv H V η' ((applyDiff? ord H V n d).getD n) S' := by
@@ -692,7 +626,6 @@ theorem applyDiff?_getD_inv (ord : KeyOrder α) (H : Hash α D) (V : RecordView 
   | none => exact ⟨η, S, inv⟩
   | some n' => exact ⟨_, _, applyDiff?_correct ord H V inv h⟩
 
-/-- `applyDiff_db` for the checked update. -/
 theorem applyDiff?_db (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     {n n' : Node R O α D} {d : Diff R O} {η S} (inv : NodeInv H V η n S)
     (ok : applyDiff? ord H V n d = some n') (p : O) (u : R) :
@@ -700,7 +633,6 @@ theorem applyDiff?_db (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α
   obtain ⟨legal, rfl⟩ := applyDiff?_legal inv ok
   exact applyDiff_db ord H V legal p u
 
-/-- `applyDiff_queue` for the checked update. -/
 theorem applyDiff?_queue [DecidableEq D] (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     {n n' : Node R O α D} {d : Diff R O} {η S} (inv : NodeInv H V η n S)
     (ok : applyDiff? ord H V n d = some n') :
@@ -725,8 +657,7 @@ theorem checkDiff_perm (V : RecordView R O α) (n : Node R O α D) {d d' : Diff 
   simp only [checkDiff, ms, all_perm hs, all_perm hc, hs.nodup_iff, (hc.map V.outpoint).nodup_iff,
     (hc.map V.rid).nodup_iff]
 
-/-- **Order independence, checked.** No uniqueness hypothesis is needed: it is
-part of the check. -/
+/-- No uniqueness hypothesis is needed: it is part of the check. -/
 theorem applyDiff?_perm (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     (n : Node R O α D) {d d' : Diff R O} (hs : d.spent.Perm d'.spent)
     (hc : d.created.Perm d'.created) :
@@ -741,7 +672,6 @@ theorem applyDiff?_perm (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O 
       exact h.1.1.1.2
     simp [applyDiff_perm ord H V n hs hc unique]
 
-/-- **Set dependence, checked.** -/
 theorem applyDiff?_sets [DecidableEq R] (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     (n : Node R O α D) {d d' : Diff R O} (ns : d.spent.Nodup) (ns' : d'.spent.Nodup)
     (nc : d.created.Nodup) (nc' : d'.created.Nodup)
@@ -751,7 +681,6 @@ theorem applyDiff?_sets [DecidableEq R] (ord : KeyOrder α) (H : Hash α D) (V :
   applyDiff?_perm ord H V n (perm_of_nodup_of_mem ns ns' sameSpent)
     (perm_of_nodup_of_mem nc nc' sameCreated)
 
-/-- Enumerations carried through the checked update. -/
 theorem applyDiff?_enumerates (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     {n n' : Node R O α D} {d : Diff R O} {η S rs} (inv : NodeInv H V η n S)
     (ok : applyDiff? ord H V n d = some n') (en : Enumerates V n.db rs) :
@@ -772,8 +701,6 @@ theorem applyDiff?_snapshot_binding [DecidableEq R] [DecidableEq D] (ord : KeyOr
 
 end Checked
 
-/-! ## Raw blocks and intra-block create-and-spend -/
-
 /-- A block's raw UTXO effect, before netting: every outpoint spent and every
 record created, in any order. An output may be created and spent in the same
 block. -/
@@ -785,9 +712,8 @@ section Raw
 
 variable [DecidableEq O]
 
-/-- Netting: a created record whose outpoint is spent in the same block is
-dropped together with that spend. It never reaches the queue or the
-database. -/
+/-- A created record whose outpoint is spent in the same block is dropped
+together with that spend. -/
 def Block.net (V : RecordView R O α) (b : Block R O) : Diff R O :=
   ⟨b.spent.filter (fun p => decide (p ∉ b.created.map V.outpoint)),
     b.created.filter (fun u => decide (V.outpoint u ∉ b.spent))⟩
@@ -817,7 +743,6 @@ def applyBlock (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α) (n : 
     (b : Block R O) : Node R O α D :=
   applyDiff ord H V n (b.net V)
 
-/-- Order independence for raw blocks. -/
 theorem applyBlock_perm (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     (n : Node R O α D) {b b' : Block R O} (hs : b.spent.Perm b'.spent)
     (hc : b.created.Perm b'.created) (unique : (b.created.map V.outpoint).Nodup) :
@@ -857,9 +782,8 @@ theorem BlockLegal.net {V : RecordView R O α} {db : O → Option R} {b : Block 
       cases hu
     · exact legal.createdNotLive a ha' p u hu pb
 
-/-- **Raw-block correctness.** Netting then applying preserves the node
-invariant. The new database removes every spent outpoint and adds every
-created record whose outpoint is not also spent in the block. -/
+/-- Netting then applying preserves the node invariant. The new database
+drops every spent outpoint and adds every created record not spent in the block. -/
 theorem applyBlock_correct (ord : KeyOrder α) (H : Hash α D) (V : RecordView R O α)
     {n : Node R O α D} {b : Block R O} {η S} (inv : NodeInv H V η n S)
     (legal : BlockLegal V n.db b) :

@@ -1,45 +1,6 @@
 import QuHash.Kaspa.Block
 import QuHash.Probability
 
-/-! # Domain-separated byte encoding
-
-The paper's wire format hashes untagged bit strings whose kinds are separated
-by length only (`Wire.encodeHash`). A Kaspa node also hashes UTXO records into
-queue elements with the same function. This file fixes a byte encoding that
-separates all hash inputs by a leading tag byte and gives each queue kind a
-fixed length.
-
-**Modeling choice (ours, not Kaspa consensus).** Digests are `m` bytes.
-
-| kind   | bytes                                                        | length    |
-|--------|--------------------------------------------------------------|-----------|
-| init   | `0x00`                                                       | 1         |
-| link   | `0x01 ‖ previous ‖ sign ‖ key` (sign `0x01` plus, `0x00` minus) | `2m + 2` |
-| root   | `0x02 ‖ head ‖ length (u64 little-endian) ‖ tail`            | `2m + 9`  |
-| record | `0x03 ‖ enc(u)` for an injective record encoding `enc`       | variable  |
-
-Main results:
-
-* `encodeInput_injective`, `encodeRecord_injective`: injective within each
-  kind (roots: for lengths below `2^64`).
-* `encode_head`, `kinds_disjoint`, `encode_injective`: the kinds are
-  disjoint, so the combined encoding of all hash inputs is injective.
-* `queue_collision_bytes`: a collision of the paper's typed game under this
-  encoding is a collision of the byte-level hash.
-* `byte_snapshot_complete`, `byte_node_snapshot_complete`: completeness of
-  the byte-level receiver for honest queues of fewer than `2^64` events.
-* `byte_snapshot_binding`: the record-layer binding of `Records.lean` ends
-  in two distinct byte strings with equal byte-level hash.
-* `KeyOrder.digest`, `byte_block_snapshot_binding`,
-  `byte_applyDiff?_snapshot_binding`: the canonical block order on byte
-  digests and per-block binding ending in a byte collision.
-* `SnapshotTrial.winsGame_iff`, `SnapshotTrial.reduce`, `snapshot_negligible`:
-  the same as a pointwise game reduction in the style of `QuHash/Security.lean`.
-* `UtxoEntry.encode_injective`: an injective encoding of a record with the
-  fields of rusty-kaspa's `UtxoEntry` and its outpoint (the byte layout is our
-  proposal).
--/
-
 namespace QuHash.Kaspa
 
 open Auth Binding Probability
@@ -91,20 +52,17 @@ def signByte (b : Bool) : Byte := if b then 1#8 else 0#8
 theorem signByte_inj {a b : Bool} (h : signByte a = signByte b) : a = b := by
   cases a <;> cases b <;> simp_all [signByte]
 
-/-! ## Queue inputs -/
-
 def tagInit : Byte := 0#8
 def tagLink : Byte := 1#8
 def tagRoot : Byte := 2#8
 def tagRecord : Byte := 3#8
 
-/-- The byte encoding of the paper's typed hash inputs. -/
+/-- The byte encoding of the paper's typed hash inputs, with a leading tag byte. -/
 def encodeInput (m : Nat) : Input (Digest m) (Event (Digest m)) → List Byte
   | .init => [tagInit]
   | .link h e => tagLink :: (h.bytes ++ (signByte e.plus :: e.key.bytes))
   | .root h n t => tagRoot :: (h.bytes ++ (leBytes 8 n ++ t.bytes))
 
-/-- Fixed lengths per kind. -/
 theorem encodeInput_length (m : Nat) (h t : Digest m) (e : Event (Digest m)) (n : Nat) :
     (encodeInput m .init).length = 1 ∧ (encodeInput m (.link h e)).length = 2 * m + 2 ∧
       (encodeInput m (.root h n t)).length = 2 * m + 9 := by
@@ -132,8 +90,6 @@ theorem encodeInput_injective {m : Nat} {a b : Input (Digest m) (Event (Digest m
     change n1 < 2 ^ 64 at ha
     change n2 < 2 ^ 64 at hb
     rw [Digest.eq_of_bytes hh, leBytes_inj (bound ▸ ha) (bound ▸ hb) hn, Digest.eq_of_bytes ht]
-
-/-! ## Records and the combined encoding -/
 
 /-- A record type with an outpoint and an injective byte encoding. -/
 structure RecordCodec (R O : Type) where
@@ -174,7 +130,7 @@ theorem encode_head {m : Nat} (c : RecordCodec R O) (x : HashInput m R) :
   | queue i => cases i <;> rfl
   | record u => rfl
 
-/-- **Domain separation.** Inputs of different kinds never share an encoding. -/
+/-- Inputs of different kinds never share an encoding. -/
 theorem kinds_disjoint {m : Nat} (c : RecordCodec R O) {x y : HashInput m R}
     (h : x.tag ≠ y.tag) : encode c x ≠ encode c y := fun eq =>
   h (Option.some.inj ((encode_head c x).symm.trans ((congrArg List.head? eq).trans (encode_head c y))))
@@ -197,8 +153,6 @@ theorem encode_injective {m : Nat} (c : RecordCodec R O) {x y : HashInput m R}
       cases j <;> simp only [HashInput.tag] <;> decide
     | record v => exact congrArg HashInput.record (encodeRecord_injective c h)
 
-/-! ## Byte-level instantiation of the record layer -/
-
 variable {m : Nat}
 
 /-- The paper's typed hash, evaluated on the byte encoding. -/
@@ -220,10 +174,7 @@ theorem queue_collision_bytes {Hb : List Byte → Digest m}
 variable [DecidableEq R] [DecidableEq O]
 
 /-- The receiver at the byte level. The opening length must fit the root's
-u64 length field. `Wire.verify` has the same kind of test for its field of
-`bits + 3` bits, which every honest queue fits (`QuHash.length_field_fits`);
-the u64 field is not shown to fit, so completeness here assumes fewer than
-`2^64` events (`byte_snapshot_complete`). -/
+u64 length field. -/
 def byteImport (c : RecordCodec R O) (Hb : List Byte → Digest m) (C : Digest m)
     (o : Opening (Digest m) (Event (Digest m))) (rs : List R) :
     Option ((Digest m → Bool) × State (Digest m) (Digest m)) :=
@@ -258,8 +209,6 @@ theorem byteImport_spec {c : RecordCodec R O} {Hb : List Byte → Digest m} {C o
   · cases h
 
 omit [DecidableEq O] in
-/-- Every valid output of the snapshot extractor on representable openings is
-a collision of the byte-level hash. -/
 theorem snapshotCollision_bytes {c : RecordCodec R O} {Hb : List Byte → Digest m} {a b rs rs' col}
     (found : extractSnapshot (queueHash Hb) (recordView c Hb) a rs b rs' = some col)
     (valid : col.Valid (queueHash Hb) (recordView c Hb))
@@ -276,8 +225,8 @@ theorem snapshotCollision_bytes {c : RecordCodec R O} {Hb : List Byte → Digest
       fun e => ne (encodeRecord_injective c e), eq⟩
 
 omit [DecidableEq R] in
-/-- **Byte-level completeness.** An honest opening whose queue has fewer than
-`2^64` events, with a record list matching the honest set, is accepted. -/
+/-- An honest opening whose queue has fewer than `2^64` events, with a record
+list matching the honest set, is accepted. -/
 theorem byte_snapshot_complete {c : RecordCodec R O} {Hb : List Byte → Digest m} {η s S rs}
     (hist : History (queueHash Hb) η s S) (hm : RecordsMatch (recordView c Hb) S rs)
     (small : s.events.length < 2 ^ 64) :
@@ -287,17 +236,14 @@ theorem byte_snapshot_complete {c : RecordCodec R O} {Hb : List Byte → Digest 
   exact honest_snapshot hist hm
 
 omit [DecidableEq R] in
-/-- Byte-level completeness for a node. -/
 theorem byte_node_snapshot_complete {c : RecordCodec R O} {Hb : List Byte → Digest m} {η n S rs}
     (inv : NodeInv (queueHash Hb) (recordView c Hb) η n S)
     (en : Enumerates (recordView c Hb) n.db rs) (small : n.queue.events.length < 2 ^ 64) :
     byteImport c Hb (commit (queueHash Hb) n.queue) (opening n.queue) rs = some (S, n.queue) :=
   byte_snapshot_complete inv.history (enumerates_match inv en) small
 
-/-- **Byte-level snapshot binding.** Two snapshots accepted for one
-commitment whose openings, decoded sets, restored states, record sets or
-outpoint maps differ give two distinct byte strings with equal hash, found by
-`byteReduce`. -/
+/-- Two snapshots accepted for one commitment that differ give two distinct
+byte strings with equal hash, found by `byteReduce`. -/
 theorem byte_snapshot_binding {c : RecordCodec R O} {Hb : List Byte → Digest m} {C a b rs rs' A B s t}
     (ha : byteImport c Hb C a rs = some (A, s)) (hb : byteImport c Hb C b rs' = some (B, t))
     (differ : a ≠ b ∨ A ≠ B ∨ s ≠ t ∨ (¬ ∀ u, u ∈ rs ↔ u ∈ rs') ∨
@@ -307,8 +253,6 @@ theorem byte_snapshot_binding {c : RecordCodec R O} {Hb : List Byte → Digest m
   obtain ⟨lb, ib⟩ := byteImport_spec hb
   obtain ⟨col, found, valid⟩ := snapshot_binding_differ ia ib differ
   exact snapshotCollision_bytes found valid la lb
-
-/-! ## Canonical order on byte digests and per-block binding -/
 
 theorem leBytes_leValue (bs : List Byte) : leBytes bs.length (leValue bs) = bs := by
   induction bs with
@@ -342,10 +286,9 @@ def KeyOrder.digest (m : Nat) : KeyOrder (Digest m) where
     apply Digest.eq_of_bytes
     rw [← List.reverse_reverse a.bytes, ← List.reverse_reverse b.bytes, ← ra, ← rb, same]
 
-/-- **Per-block binding at the byte level.** After a legal diff, a snapshot
-accepted by the byte-level receiver at the new header commitment is the new
-node state and database, or two distinct byte strings with equal hash are
-extracted. The honest queue length must fit the u64 length field. -/
+/-- After a legal diff, a snapshot accepted by `byteImport` at the new
+commitment is the new node state and database, or a byte collision is
+extracted. The new queue must fit the u64 length field. -/
 theorem byte_block_snapshot_binding {c : RecordCodec R O}
     {Hb : List Byte → Digest m} {η n S rs₀ d o rs A t}
     (inv : NodeInv (queueHash Hb) (recordView c Hb) η n S)
@@ -378,8 +321,6 @@ theorem byte_applyDiff?_snapshot_binding {c : RecordCodec R O}
   obtain ⟨legal, rfl⟩ := applyDiff?_legal inv ok
   exact byte_block_snapshot_binding inv legal en small accept
 
-/-! ## The game form -/
-
 /-- Record sets differ, decided without enumerating the record universe. -/
 def recordsDiffer (rs rs' : List R) : Bool :=
   rs.any (fun u => decide (u ∉ rs')) || rs'.any (fun u => decide (u ∉ rs))
@@ -404,8 +345,6 @@ theorem recordsDiffer_iff (rs rs' : List R) :
       exact Classical.byContradiction fun hu' => none (Or.inr ⟨u, hu, hu'⟩)
 
 omit [DecidableEq R] in
-/-- Accepted snapshots with equal record sets have equal decoded sets, so the
-record-set condition covers every win of the binding game. -/
 theorem decoded_of_records {H : Hash (Digest m) (Digest m)} {V : RecordView R O (Digest m)}
     {C a b rs rs' A B s t}
     (ha : importSnapshot H V C a rs = some (A, s)) (hb : importSnapshot H V C b rs' = some (B, t))
@@ -427,9 +366,7 @@ structure SnapshotTrial (m : Nat) (R : Type) where
   rightRecords : List R
 
 /-- The adversary wins if both snapshots are accepted and their openings or
-their record sets differ. By `winsGame_iff` this is exactly acceptance of both
-with different openings, decoded sets, restored states, record sets or
-outpoint maps. -/
+record sets differ. -/
 def SnapshotTrial.winsGame (c : RecordCodec R O) (t : SnapshotTrial m R) : Bool :=
   match byteImport c t.H t.commitment t.left t.leftRecords,
       byteImport c t.H t.commitment t.right t.rightRecords with
@@ -495,16 +432,6 @@ theorem snapshot_negligible (c : RecordCodec R O) (law : (m : Nat) → OutcomeLa
     LawNegligible law (fun _ => SnapshotTrial.winsGame c) :=
   law_negligible_of_reduction (fun _ => SnapshotTrial.reduce c) cr
 
-/-! ## A Kaspa-shaped UTXO record
-
-The fields follow rusty-kaspa master at commit `68cf8a51` (2026-11-29):
-`TransactionOutpoint { transaction_id: Hash, index: u32 }` in
-`consensus/core/src/tx.rs`, and `UtxoEntry { amount: u64, script_public_key:
-ScriptPublicKey, block_daa_score: u64, is_coinbase: bool, covenant_id:
-Option<Hash> }` in `consensus/core/src/utxo/utxo_entry.rs`, with
-`ScriptPublicKey { version: u16, script }` in
-`consensus/core/src/tx/script_public_key.rs`. -/
-
 /-- An outpoint: a 32-byte transaction id and a 32-bit output index. -/
 structure Outpoint where
   transactionId : Digest 32
@@ -546,12 +473,9 @@ theorem encodeCovenant_append_inj {a b : Option (Digest 32)} {r r' : List Byte}
       obtain ⟨hx, hr⟩ := List.append_inj (List.cons.inj h).2 (by rw [x.size, y.size])
       exact ⟨congrArg some (Digest.eq_of_bytes hx), hr⟩
 
-/-- Outpoint (transaction id, u32 index), amount (u64), script version (u16),
-block DAA score (u64), coinbase flag (one byte), covenant id (`0x00`, or
-`0x01` and 32 bytes), then the script with a u64 length prefix. Integers are
-little-endian. This byte layout is a proposal; it is not rusty-kaspa's
-serialization, which places the script before the DAA score. The script is
-last so that the encoding is injective without a bound on its length. -/
+/-- Outpoint, amount, script version, block DAA score, coinbase flag and
+covenant id, then the script with a u64 length prefix. Integers are
+little-endian. -/
 def UtxoEntry.encode (u : UtxoEntry) : List Byte :=
   u.outpoint.transactionId.bytes ++ (leBytes 4 u.outpoint.index.toNat ++
     (leBytes 8 u.amount.toNat ++ (leBytes 2 u.scriptPublicKey.version.toNat ++

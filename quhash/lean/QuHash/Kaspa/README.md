@@ -23,6 +23,7 @@ Build: `lake build` in `quhash/lean` (Lean `v4.19.0`, no Mathlib).
 
 ### `Records.lean`: snapshot import check
 
+The check is the one in the "Snapshot transfer" subsection of `main.tex`.
 A record type is seen through a `RecordView` (outpoint, queue element
 `rid u`).
 
@@ -141,6 +142,9 @@ A record type is seen through a `RecordView` (outpoint, queue element
   (u64 LE), script.
 
 ### `Rollback.lean`: undo journals and reorgs
+
+A QuHash state holds the whole queue, so a node that follows reorgs keeps an
+undo journal per block.
 
 * `Entry`: per endpoint action, `appended` (event, previous tail, previous
   length) or `consumed` (event, previous head, previous length, previous minus

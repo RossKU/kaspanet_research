@@ -1,42 +1,5 @@
 import QuHash.Wire
 
-/-! # Record layer: the snapshot import check
-
-`main.tex` (subsection "Snapshot transfer") describes the check a joining node
-runs on a UTXO snapshot. The queue elements are record digests `x = H(u)`.
-The node verifies the queue opening against the header commitment and then
-requires that
-
-* exactly one supplied record matches each live digest,
-* there are no extra records, and
-* the live outpoints are distinct.
-
-This file states that check on top of the paper's verifier `importOpening`
-(the parsed-opening stage of `Wire.verify`). The record type is abstract. A
-`RecordView` exposes its outpoint and its queue element. Instantiations put
-`rid u = H (enc u)` (see `wireSnapshot` below and `Kaspa/Encoding.lean`).
-
-Main results:
-
-* `checkRecords_iff`: the executable check decides `RecordsMatch`.
-* `honest_snapshot`: completeness for every honest history.
-* `RecordsMatch.utxoMap_iff`, `RecordsMatch.functional`: an accepted record
-  list is a function from outpoints to records.
-* `snapshot_binding`: two accepted snapshots for one commitment agree on the
-  opening, the decoded set, the restored state, the record set and the
-  outpoint map, or the explicit extractor `extractSnapshot` returns a
-  collision, either in the queue hash (via the paper's `extract`) or between
-  two record digests.
-* `wire_snapshot_binding`: the same statement for the paper's bit-level
-  verifier `Wire.verify`, ending in a collision of `H` on bit strings.
-
-At this typed level the queue hash `H` and the record digest `V.rid` are
-separate functions, so the record branch is a collision of `V.rid`, not of
-`H`. A collision of one hash function is obtained when both are derived from
-it: `wire_snapshot_binding` here (`rid u = H (enc u)`) and
-`byte_snapshot_binding` in `Kaspa/Encoding.lean`.
--/
-
 namespace QuHash.Kaspa
 
 open Auth Binding
@@ -84,7 +47,6 @@ theorem nodup_of_nodup_map {f : β → γ} {l : List β} (h : (l.map f).Nodup) :
     rw [List.map_cons, List.nodup_cons] at h
     exact List.nodup_cons.mpr ⟨fun hx => h.1 (List.mem_map_of_mem hx), ih h.2⟩
 
-/-- Looking up a key in a list whose keys are distinct. -/
 theorem find_key_spec [DecidableEq γ] {k : β → γ} {l : List β} (h : (l.map k).Nodup)
     (p : γ) (u : β) : l.find? (fun v => k v == p) = some u ↔ u ∈ l ∧ k u = p := by
   constructor
@@ -101,9 +63,8 @@ end Lists
 
 variable {R O α D : Type}
 
-/-- The receiver's conditions on the supplied records against a decoded live
-set `S`. Together, `covers` and `digestsUnique` say that exactly one record
-matches each live digest. `onlyLive` excludes extra records. -/
+/-- The receiver's conditions on the supplied records against a decoded set
+`S`. `covers` and `digestsUnique` give exactly one record per live digest. -/
 structure RecordsMatch (V : RecordView R O α) (S : α → Bool) (rs : List R) : Prop where
   covers : ∀ x, S x = true → ∃ u ∈ rs, V.rid u = x
   onlyLive : ∀ u ∈ rs, S (V.rid u) = true
@@ -141,13 +102,12 @@ theorem RecordsMatch.live_iff (h : RecordsMatch V S rs) (x : α) :
     S x = true ↔ ∃ u ∈ rs, V.rid u = x :=
   ⟨h.covers x, fun ⟨u, hu, hx⟩ => hx ▸ h.onlyLive u hu⟩
 
-/-- Exactly one record per live digest. -/
 theorem RecordsMatch.exactlyOne (h : RecordsMatch V S rs) {x : α} (hx : S x = true) :
     ∃ u, (u ∈ rs ∧ V.rid u = x) ∧ ∀ v, v ∈ rs ∧ V.rid v = x → v = u := by
   obtain ⟨u, hu, hr⟩ := h.covers x hx
   exact ⟨u, ⟨hu, hr⟩, fun v ⟨hv, hvr⟩ => nodup_map_inj h.digestsUnique hv hu (hvr.trans hr.symm)⟩
 
-/-- Distinct live outpoints: two accepted records with one outpoint are equal. -/
+/-- Two accepted records with one outpoint are equal. -/
 theorem RecordsMatch.functional (h : RecordsMatch V S rs) {u v : R} (hu : u ∈ rs) (hv : v ∈ rs)
     (same : V.outpoint u = V.outpoint v) : u = v :=
   nodup_map_inj h.outpointsUnique hu hv same
@@ -169,7 +129,6 @@ theorem RecordsMatch.utxoMap_iff {V : RecordView R O α} {S rs} (h : RecordsMatc
     (p : O) (u : R) : utxoMap V rs p = some u ↔ u ∈ rs ∧ V.outpoint u = p :=
   find_key_spec h.outpointsUnique p u
 
-/-- The outpoint map depends only on the record set. -/
 theorem utxoMap_eq {V : RecordView R O α} {S S' rs rs'} (h : RecordsMatch V S rs)
     (h' : RecordsMatch V S' rs') (same : ∀ u, u ∈ rs ↔ u ∈ rs') :
     utxoMap V rs = utxoMap V rs' := by
@@ -216,8 +175,8 @@ theorem importSnapshot_spec {H : Hash α D} {V : RecordView R O α} {C o rs S s}
       exact c ((checkRecords_iff V o.events rs).mpr m)
 
 omit [DecidableEq R] in
-/-- **Completeness.** The honest opening with any record list matching the
-honest set is accepted and restores the full queue state. -/
+/-- The honest opening with any record list matching the honest set is
+accepted and restores the full queue state. -/
 theorem honest_snapshot {H : Hash α D} {V : RecordView R O α} {η s S rs}
     (hist : History H η s S) (hm : RecordsMatch V S rs) :
     importSnapshot H V (commit H s) (opening s) rs = some (S, s) :=
@@ -245,8 +204,6 @@ private theorem partner {V : RecordView R O α} {S rs rs'} (h : RecordsMatch V S
     exact ⟨v, rfl, fun e => hu' (e ▸ List.mem_of_find?_eq_some hf), rv.symm⟩
 
 omit [DecidableEq O] in
-/-- Two record lists that match the same decoded set and differ as sets give a
-record-digest collision. -/
 theorem recordCollision_spec {V : RecordView R O α} {S rs rs'} (h : RecordsMatch V S rs)
     (h' : RecordsMatch V S rs') (differ : ¬ ∀ u, u ∈ rs ↔ u ∈ rs') :
     ∃ u v, recordCollision V rs rs' = some (u, v) ∧ u ≠ v ∧ V.rid u = V.rid v := by
@@ -271,10 +228,8 @@ theorem recordCollision_spec {V : RecordView R O α} {S rs rs'} (h : RecordsMatc
         simpa using List.find?_eq_none.mp f2 u hu
       exact absurd (fun u => ⟨sub u, sup u⟩) differ
 
-/-- The output of the snapshot extractor. A `record` output is valid when the
-two records are distinct and have the same `V.rid`; it is a collision of the
-record digest, which is a collision of a hash function only for views of the
-form `rid u = G (enc u)` with injective `enc` (`wireView`, `recordView`). -/
+/-- The output of the snapshot extractor. A `record` output is a collision of
+the record digest `V.rid`. -/
 inductive SnapshotCollision (D E R : Type) where
   | queue (pair : Input D E × Input D E)
   | record (left right : R)
@@ -292,8 +247,8 @@ def extractSnapshot (H : Hash α D) (V : RecordView R O α) (a : Opening D (Even
   if a = b then (recordCollision V rs rs').map fun (u, v) => .record u v
   else (extract H a b).map .queue
 
-/-- **Snapshot binding.** Two snapshots accepted for one commitment agree on
-everything the node keeps, or the extractor returns a collision. -/
+/-- Two snapshots accepted for one commitment agree on everything the node
+keeps, or the extractor returns a collision. -/
 theorem snapshot_binding {H : Hash α D} {V : RecordView R O α} {C : D}
     {a b : Opening D (Event α)} {rs rs' : List R} {A B s t}
     (ha : importSnapshot H V C a rs = some (A, s)) (hb : importSnapshot H V C b rs' = some (B, t)) :
@@ -312,9 +267,7 @@ theorem snapshot_binding {H : Hash α D} {V : RecordView R O α} {C : D}
   · obtain ⟨p, found, coll⟩ := accepted_openings_collision oa ob eq
     exact Or.inr ⟨.queue p, by simp [extractSnapshot, eq, found], coll⟩
 
-/-- The binding game's win conditions: different openings, decoded sets,
-restored states, record sets or outpoint maps. Each yields a collision. This
-is the negation of the agreement clause of `snapshot_binding`. -/
+/-- The win-condition form of `snapshot_binding`. -/
 theorem snapshot_binding_differ {H : Hash α D} {V : RecordView R O α} {C : D}
     {a b : Opening D (Event α)} {rs rs' : List R} {A B s t}
     (ha : importSnapshot H V C a rs = some (A, s)) (hb : importSnapshot H V C b rs' = some (B, t))
@@ -328,8 +281,6 @@ theorem snapshot_binding_differ {H : Hash α D} {V : RecordView R O α} {C : D}
     · exact absurd same d
     · exact absurd maps d
   · exact found
-
-/-! ## The same check on the paper's bit-level verifier -/
 
 section WireLevel
 
@@ -349,8 +300,8 @@ def wireSnapshot (bits : Nat) (H : Bits → Key bits) (enc : R → Bits) (op : R
   | some (S, s) => if checkRecords (wireView bits H enc op) s.events rs then some (S, s) else none
   | none => none
 
-/-- Distinct frames go to the paper's `Wire.reduce`. Equal frames go to the
-record search. The output is a pair of bit strings for the collision game. -/
+/-- Distinct frames go to the paper's `Wire.reduce`, equal frames to the
+record search. -/
 def wireReduce (bits : Nat) (H : Bits → Key bits) (enc : R → Bits) (op : R → O)
     (left : Bits) (rs : List R) (right : Bits) (rs' : List R) : Option (Bits × Bits) :=
   if left = right then
@@ -388,10 +339,9 @@ theorem honest_wireSnapshot {H : Bits → Key bits} {enc : R → Bits} {op : R �
     exact hm
   simp [wireSnapshot, Wire.honest_verify hist, c]
 
-/-- **Bit-level snapshot binding.** With an injective record encoding, two
-snapshots accepted for one commitment agree on the frame, the decoded set, the
-restored state, the record set and the outpoint map, or `wireReduce` returns
-two distinct bit strings with equal `H`. -/
+/-- With an injective record encoding, two snapshots accepted for one
+commitment agree on everything the node keeps, or `wireReduce` returns two
+distinct bit strings with equal `H`. -/
 theorem wire_snapshot_binding {H : Bits → Key bits} {enc : R → Bits} {op : R → O}
     (encInj : ∀ u v, enc u = enc v → u = v) {C left right rs rs' A B s t}
     (ha : wireSnapshot bits H enc op C left rs = some (A, s))
